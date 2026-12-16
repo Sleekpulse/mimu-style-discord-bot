@@ -486,6 +486,38 @@ async function handleTest(interaction, sub) {
   return ephemeral(`✅ Sent a test ${label} message to <#${channelId}>.`);
 }
 
+async function sendWarnDmRest(targetId, guildName, { reason, total, quarantinedRoleName }) {
+  const embed = {
+    title: quarantinedRoleName ? '🚨 You have been quarantined' : '⚠️ You have been warned',
+    color: quarantinedRoleName ? 0xed4245 : 0xfee75c,
+    description: `You received a warning in **${guildName}**.`,
+    fields: [
+      { name: 'Reason', value: reason },
+      { name: 'Warnings', value: total < 3 ? `${total} of 3` : `${total}` },
+    ],
+    footer: { text: 'If you believe this was a mistake, please contact the staff team.' },
+  };
+  if (quarantinedRoleName) {
+    embed.fields.push({
+      name: 'Quarantine',
+      value: `You have been given the **${quarantinedRoleName}** role because you reached 3 warnings.`,
+    });
+  }
+  try {
+    const dm = await discordApi('/users/@me/channels', {
+      method: 'POST',
+      body: { recipient_id: targetId },
+    });
+    await discordApi(`/channels/${dm.id}/messages`, {
+      method: 'POST',
+      body: { content: `<@${targetId}>`, embeds: [embed] },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function handleWarn(interaction, sub, opts) {
   const guildId = interaction.guild_id;
   if (!hasPerm(interaction.member, PERM.MODERATE)) {
@@ -543,6 +575,7 @@ async function handleWarn(interaction, sub, opts) {
       timestamp: new Date().toISOString(),
     };
 
+    let quarantinedRoleName = null;
     if (total >= 3) {
       const settings = await getSettings(guildId);
       const roleId = settings.quarantine_role_id;
@@ -564,6 +597,7 @@ async function handleWarn(interaction, sub, opts) {
             value: `<@&${roleId}> is configured, but this user is not currently a member of the server, so the role could not be assigned.`,
           });
         } else if ((ctx.targetMember.roles || []).includes(roleId)) {
+          quarantinedRoleName = role.name;
           embed.fields.push({
             name: 'Auto-Quarantine',
             value: `<@${targetId}> already has the quarantine role <@&${roleId}>.`,
@@ -584,6 +618,7 @@ async function handleWarn(interaction, sub, opts) {
               method: 'PUT',
               headers: { 'X-Audit-Log-Reason': 'Auto-quarantine: reached 3 warnings' },
             });
+            quarantinedRoleName = role.name;
             embed.fields.push({
               name: 'Auto-Quarantine',
               value: `🚨 <@${targetId}> has been quarantined with <@&${roleId}> for reaching 3 warnings.`,
@@ -597,6 +632,18 @@ async function handleWarn(interaction, sub, opts) {
         }
       }
     }
+
+    const dmSent = await sendWarnDmRest(targetId, ctx.guild?.name || 'this server', {
+      reason,
+      total,
+      quarantinedRoleName,
+    });
+    embed.fields.push({
+      name: 'DM Notification',
+      value: dmSent
+        ? `📩 DM sent to the user with the reason and warning count${quarantinedRoleName ? ', including the quarantine notice' : ''}.`
+        : '📩 DM could not be delivered — the user likely has DMs closed or blocked the bot. Please inform them in the server.',
+    });
     return ephemeral(undefined, [embed]);
   }
 

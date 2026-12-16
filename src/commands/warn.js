@@ -51,6 +51,38 @@ function requirePermission(interaction) {
   return interaction.memberPermissions?.has(PermissionFlagsBits.ModerateMembers);
 }
 
+/**
+ * DM the warned user with the reason, their warning count, and (when the
+ * quarantine role was assigned) a quarantine notice. Returns true when the
+ * DM was delivered, false when it could not be sent (e.g. DMs closed).
+ */
+async function sendWarnDm(targetUser, guild, { reason, total, quarantinedRoleName }) {
+  const embed = new EmbedBuilder()
+    .setTitle(quarantinedRoleName ? '🚨 You have been quarantined' : '⚠️ You have been warned')
+    .setColor(quarantinedRoleName ? 0xed4245 : 0xfee75c)
+    .setDescription(`You received a warning in **${guild.name}**.`)
+    .addFields(
+      { name: 'Reason', value: reason },
+      { name: 'Warnings', value: total < WARNING_LIMIT ? `${total} of ${WARNING_LIMIT}` : `${total}` },
+    )
+    .setFooter({ text: 'If you believe this was a mistake, please contact the staff team.' });
+
+  if (quarantinedRoleName) {
+    embed.addFields({
+      name: 'Quarantine',
+      value: `You have been given the **${quarantinedRoleName}** role because you reached ${WARNING_LIMIT} warnings.`,
+    });
+  }
+
+  try {
+    await targetUser.send({ content: `<@${targetUser.id}>`, embeds: [embed] });
+    return true;
+  } catch (error) {
+    console.error('[warn] Could not DM warned user:', error.message);
+    return false;
+  }
+}
+
 async function handleAdd(interaction) {
   const targetUser = interaction.options.getUser('user');
   const reason = interaction.options.getString('reason');
@@ -77,6 +109,7 @@ async function handleAdd(interaction) {
     .setTimestamp();
 
   // Auto-quarantine at 3+ warnings.
+  let quarantinedRoleName = null;
   if (total >= WARNING_LIMIT) {
     const { quarantine_role_id: quarantineRoleId } = getSettings(guildId);
 
@@ -100,6 +133,7 @@ async function handleAdd(interaction) {
           value: `${role} is configured, but this user is not currently a member of the server, so the role could not be assigned.`,
         });
       } else if (check.targetMember.roles.cache.has(role.id)) {
+        quarantinedRoleName = role.name;
         embed.addFields({
           name: 'Auto-Quarantine',
           value: `${targetUser} already has the quarantine role ${role}.`,
@@ -123,6 +157,7 @@ async function handleAdd(interaction) {
             role,
             `Auto-quarantine: reached ${WARNING_LIMIT} warnings`,
           );
+          quarantinedRoleName = role.name;
           embed.addFields({
             name: 'Auto-Quarantine',
             value: `🚨 ${targetUser} has been quarantined with ${role} for reaching ${WARNING_LIMIT} warnings.`,
@@ -137,6 +172,19 @@ async function handleAdd(interaction) {
       }
     }
   }
+
+  // Notify the warned user by DM (reason + count + quarantine if assigned).
+  const dmSent = await sendWarnDm(targetUser, interaction.guild, {
+    reason,
+    total,
+    quarantinedRoleName,
+  });
+  embed.addFields({
+    name: 'DM Notification',
+    value: dmSent
+      ? `📩 DM sent to the user with the reason and warning count${quarantinedRoleName ? ', including the quarantine notice' : ''}.`
+      : '📩 DM could not be delivered — the user likely has DMs closed or blocked the bot. Please inform them in the server.',
+  });
 
   await interaction.reply({ embeds: [embed], ephemeral: true });
 }
