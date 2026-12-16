@@ -1,0 +1,92 @@
+import {
+  PermissionFlagsBits,
+  SlashCommandBuilder,
+} from 'discord.js';
+import { getEmbed, getSettings } from '../database.js';
+import { parseMessage } from '../utils/variables.js';
+
+export const data = new SlashCommandBuilder()
+  .setName('test')
+  .setDescription('Test the configured welcome/leave messages')
+  .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+  .setDMPermission(false)
+  .addSubcommand((sub) =>
+    sub.setName('greet').setDescription('Test the welcome message in the greet channel'),
+  )
+  .addSubcommand((sub) =>
+    sub.setName('leave').setDescription('Test the leave message in the leave channel'),
+  );
+
+export async function execute(interaction) {
+  if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+    await interaction.reply({
+      content: 'You need the **Manage Server** permission to use this command.',
+      ephemeral: true,
+    });
+    return;
+  }
+
+  const sub = interaction.options.getSubcommand();
+  const settings = getSettings(interaction.guildId);
+  const isGreet = sub === 'greet';
+
+  const channelId = isGreet ? settings.greet_channel_id : settings.leave_channel_id;
+  const message = isGreet ? settings.greet_message : settings.leave_message;
+  const label = isGreet ? 'greet' : 'leave';
+
+  if (!channelId) {
+    await interaction.reply({
+      content: `No ${label} channel is set. Use \`/set ${label} channel channel:<#channel>\` first.`,
+      ephemeral: true,
+    });
+    return;
+  }
+
+  if (!message) {
+    await interaction.reply({
+      content: `No ${label} message is set. Use \`/set ${label} message message:<text>\` first.`,
+      ephemeral: true,
+    });
+    return;
+  }
+
+  const channel = await interaction.guild.channels.fetch(channelId).catch(() => null);
+  if (!channel || !channel.isTextBased()) {
+    await interaction.reply({
+      content: `The configured ${label} channel could not be found or is not a text channel. Please set it again with \`/set ${label} channel\`.`,
+      ephemeral: true,
+    });
+    return;
+  }
+
+  // The invoker is used as the test member for variable parsing.
+  const payload = parseMessage(
+    message,
+    { user: interaction.user, guild: interaction.guild },
+    (name) => getEmbed(interaction.guildId, name),
+  );
+
+  if (!payload.content && payload.embeds.length === 0) {
+    await interaction.reply({
+      content: `The configured ${label} message is empty after parsing (check any \`{embed:name}\` tags).`,
+      ephemeral: true,
+    });
+    return;
+  }
+
+  try {
+    await channel.send(payload);
+  } catch (error) {
+    console.error(`[test] Failed to send ${label} message:`, error);
+    await interaction.reply({
+      content: `I could not send a message in ${channel}. Make sure I have the **View Channel** and **Send Messages** permissions there.`,
+      ephemeral: true,
+    });
+    return;
+  }
+
+  await interaction.reply({
+    content: `✅ Sent a test ${label} message to ${channel}.`,
+    ephemeral: true,
+  });
+}

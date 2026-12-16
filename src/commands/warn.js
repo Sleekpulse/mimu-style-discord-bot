@@ -1,0 +1,201 @@
+import {
+  EmbedBuilder,
+  PermissionFlagsBits,
+  SlashCommandBuilder,
+} from 'discord.js';
+import {
+  addWarning,
+  clearWarnings,
+  countWarnings,
+  getSettings,
+  getWarnings,
+} from '../database.js';
+import { botHasPermission, checkCanModerate } from '../utils/moderation.js';
+
+const WARNING_LIMIT = 3;
+
+export const data = new SlashCommandBuilder()
+  .setName('warn')
+  .setDescription('Warn, list warnings for, or clear warnings from a member')
+  .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
+  .setDMPermission(false)
+  .addSubcommand((sub) =>
+    sub
+      .setName('add')
+      .setDescription('Warn a member (auto-quarantine at 3 warnings)')
+      .addUserOption((option) =>
+        option.setName('user').setDescription('Member to warn').setRequired(true),
+      )
+      .addStringOption((option) =>
+        option.setName('reason').setDescription('Reason for the warning').setRequired(true).setMaxLength(1000),
+      ),
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName('list')
+      .setDescription('Show a member\u2019s warning history')
+      .addUserOption((option) =>
+        option.setName('user').setDescription('Member to check').setRequired(true),
+      ),
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName('clear')
+      .setDescription('Clear all warnings for a member')
+      .addUserOption((option) =>
+        option.setName('user').setDescription('Member to clear').setRequired(true),
+      ),
+  );
+
+function requirePermission(interaction) {
+  return interaction.memberPermissions?.has(PermissionFlagsBits.ModerateMembers);
+}
+
+async function handleAdd(interaction) {
+  const targetUser = interaction.options.getUser('user');
+  const reason = interaction.options.getString('reason');
+
+  const check = await checkCanModerate(interaction, targetUser);
+  if (!check.allowed) {
+    await interaction.reply({ content: check.error, ephemeral: true });
+    return;
+  }
+
+  const guildId = interaction.guildId;
+  addWarning(guildId, targetUser.id, interaction.user.id, reason);
+  const total = countWarnings(guildId, targetUser.id);
+
+  const embed = new EmbedBuilder()
+    .setTitle('⚠️ Member Warned')
+    .setColor(0xfee75c)
+    .addFields(
+      { name: 'User', value: `${targetUser} (\`${targetUser.tag ?? targetUser.username}\`)`, inline: true },
+      { name: 'Warnings', value: String(total), inline: true },
+      { name: 'Reason', value: reason },
+    )
+    .setFooter({ text: `Warned by ${interaction.user.tag}` })
+    .setTimestamp();
+
+  // Auto-quarantine at 3+ warnings.
+  if (total >= WARNING_LIMIT) {
+    const { quarantine_role_id: quarantineRoleId } = getSettings(guildId);
+
+    if (!quarantineRoleId) {
+      embed.addFields({
+        name: 'Auto-Quarantine',
+        value: `This member has reached ${WARNING_LIMIT} warnings, but no quarantine role is set. Configure one with \`/set quarantine role role:<@role>\`.`,
+      });
+    } else {
+      const role = interaction.guild.roles.cache.get(quarantineRoleId)
+        ?? (await interaction.guild.roles.fetch(quarantineRoleId).catch(() => null));
+
+      if (!role) {
+        embed.addFields({
+          name: 'Auto-Quarantine',
+          value: 'The configured quarantine role no longer exists. Set a new one with `/set quarantine role role:<@role>`.',
+        });
+      } else if (!check.targetMember) {
+        embed.addFields({
+          name: 'Auto-Quarantine',
+          value: `${role} is configured, but this user is not currently a member of the server, so the role could not be assigned.`,
+        });
+      } else if (check.targetMember.roles.cache.has(role.id)) {
+        embed.addFields({
+          name: 'Auto-Quarantine',
+          value: `${targetUser} already has the quarantine role ${role}.`,
+        });
+      } else if (!botHasPermission(interaction.guild, PermissionFlagsBits.ManageRoles)) {
+        embed.addFields({
+          name: 'Auto-Quarantine',
+          value: `This member reached ${WARNING_LIMIT} warnings, but I do not have the **Manage Roles** permission, so I could not assign ${role}.`,
+        });
+      } else if (
+        interaction.guild.members.me &&
+        role.position >= interaction.guild.members.me.roles.highest.position
+      ) {
+        embed.addFields({
+          name: 'Auto-Quarantine',
+          value: `This member reached ${WARNING_LIMIT} warnings, but ${role} is above my highest role, so I could not assign it. Move my role above it in Server Settings → Roles.`,
+        });
+      } else {
+        try {
+          await check.targetMember.roles.add(
+            role,
+            `Auto-quarantine: reached ${WARNING_LIMIT} warnings`,
+          );
+          embed.addFields({
+            name: 'Auto-Quarantine',
+            value: `🚨 ${targetUser} has been quarantined with ${role} for reaching ${WARNING_LIMIT} warnings.`,
+          });
+        } catch (error) {
+          console.error('[warn] Failed to assign quarantine role:', error);
+          embed.addFields({
+            name: 'Auto-Quarantine',
+            value: `This member reached ${WARNING_LIMIT} warnings, but I could not assign ${role}. Check my role hierarchy and permissions.`,
+          });
+        }
+      }
+    }
+  }
+
+  await interaction.reply({ embeds: [embed], ephemeral: true });
+}
+
+async function handleList(interaction) {
+  const targetUser = interaction.options.getUser('user');
+  const warnings = getWarnings(interaction.guildId, targetUser.id);
+
+  if (warnings.length === 0) {
+    await interaction.reply({
+      content: `${targetUser} has no warnings in this server.`,
+      ephemeral: true,
+    });
+    return;
+  }
+
+  const lines = warnings.map((warning, index) => {
+    const when = Math.floor(warning.created_at / 1000);
+    return `**${index + 1}.** <t:${when}:R> (<t:${when}:f>) by <@${warning.moderator_id}>\n${warning.reason ?? 'No reason given'}`;
+  });
+
+  const embed = new EmbedBuilder()
+    .setTitle(`Warnings for ${targetUser.tag ?? targetUser.username}`)
+    .setColor(0xfee75c)
+    .setDescription(lines.join('\n\n').slice(0, 4096))
+    .setFooter({ text: `Total warnings: ${warnings.length}` });
+
+  await interaction.reply({ embeds: [embed], ephemeral: true });
+}
+
+async function handleClear(interaction) {
+  const targetUser = interaction.options.getUser('user');
+  const deleted = clearWarnings(interaction.guildId, targetUser.id);
+
+  const embed = new EmbedBuilder()
+    .setTitle('Warnings Cleared')
+    .setColor(0x57f287)
+    .setDescription(
+      deleted > 0
+        ? `Cleared **${deleted}** warning(s) for ${targetUser}.`
+        : `${targetUser} had no warnings to clear.`,
+    );
+
+  await interaction.reply({ embeds: [embed], ephemeral: true });
+}
+
+export async function execute(interaction) {
+  if (!requirePermission(interaction)) {
+    await interaction.reply({
+      content: 'You need the **Timeout Members** (Moderate Members) permission to use this command.',
+      ephemeral: true,
+    });
+    return;
+  }
+
+  const sub = interaction.options.getSubcommand();
+  if (sub === 'add') return handleAdd(interaction);
+  if (sub === 'list') return handleList(interaction);
+  if (sub === 'clear') return handleClear(interaction);
+
+  await interaction.reply({ content: 'Unknown subcommand.', ephemeral: true });
+}

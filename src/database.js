@@ -1,0 +1,196 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import Database from 'better-sqlite3';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const dataDir = path.join(__dirname, '..', 'data');
+fs.mkdirSync(dataDir, { recursive: true });
+
+const db = new Database(path.join(dataDir, 'bot.db'));
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS guild_settings (
+    guild_id TEXT PRIMARY KEY,
+    greet_channel_id TEXT,
+    greet_message TEXT,
+    leave_channel_id TEXT,
+    leave_message TEXT,
+    quarantine_role_id TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS embeds (
+    guild_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    title TEXT,
+    description TEXT,
+    color TEXT,
+    author_text TEXT,
+    author_icon TEXT,
+    footer_text TEXT,
+    footer_icon TEXT,
+    thumbnail TEXT,
+    image TEXT,
+    PRIMARY KEY (guild_id, name)
+  );
+
+  CREATE TABLE IF NOT EXISTS warnings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    moderator_id TEXT NOT NULL,
+    reason TEXT,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_warnings_guild_user
+    ON warnings (guild_id, user_id);
+`);
+
+// ---------------------------------------------------------------------------
+// Guild settings
+// ---------------------------------------------------------------------------
+
+const SETTING_COLUMNS = new Set([
+  'greet_channel_id',
+  'greet_message',
+  'leave_channel_id',
+  'leave_message',
+  'quarantine_role_id',
+]);
+
+export function getSettings(guildId) {
+  return (
+    db.prepare('SELECT * FROM guild_settings WHERE guild_id = ?').get(guildId) ?? {
+      guild_id: guildId,
+      greet_channel_id: null,
+      greet_message: null,
+      leave_channel_id: null,
+      leave_message: null,
+      quarantine_role_id: null,
+    }
+  );
+}
+
+export function setSetting(guildId, column, value) {
+  if (!SETTING_COLUMNS.has(column)) {
+    throw new Error(`Invalid guild_settings column: ${column}`);
+  }
+  db.prepare(
+    `INSERT INTO guild_settings (guild_id, ${column}) VALUES (?, ?)
+     ON CONFLICT(guild_id) DO UPDATE SET ${column} = excluded.${column}`,
+  ).run(guildId, value);
+}
+
+export const setGreetChannel = (guildId, channelId) =>
+  setSetting(guildId, 'greet_channel_id', channelId);
+export const setGreetMessage = (guildId, message) =>
+  setSetting(guildId, 'greet_message', message);
+export const setLeaveChannel = (guildId, channelId) =>
+  setSetting(guildId, 'leave_channel_id', channelId);
+export const setLeaveMessage = (guildId, message) =>
+  setSetting(guildId, 'leave_message', message);
+export const setQuarantineRole = (guildId, roleId) =>
+  setSetting(guildId, 'quarantine_role_id', roleId);
+
+// ---------------------------------------------------------------------------
+// Embeds
+// ---------------------------------------------------------------------------
+
+export function createEmbed(guildId, name) {
+  const result = db
+    .prepare('INSERT OR IGNORE INTO embeds (guild_id, name) VALUES (?, ?)')
+    .run(guildId, name);
+  return result.changes > 0;
+}
+
+export function getEmbed(guildId, name) {
+  return (
+    db
+      .prepare('SELECT * FROM embeds WHERE guild_id = ? AND name = ?')
+      .get(guildId, name) ?? null
+  );
+}
+
+export function listEmbeds(guildId) {
+  return db
+    .prepare('SELECT name FROM embeds WHERE guild_id = ? ORDER BY name ASC')
+    .all(guildId)
+    .map((row) => row.name);
+}
+
+export function deleteEmbed(guildId, name) {
+  const result = db
+    .prepare('DELETE FROM embeds WHERE guild_id = ? AND name = ?')
+    .run(guildId, name);
+  return result.changes > 0;
+}
+
+const EMBED_COLUMNS = new Set([
+  'title',
+  'description',
+  'color',
+  'author_text',
+  'author_icon',
+  'footer_text',
+  'footer_icon',
+  'thumbnail',
+  'image',
+]);
+
+export function updateEmbedField(guildId, name, column, value) {
+  if (!EMBED_COLUMNS.has(column)) {
+    throw new Error(`Invalid embeds column: ${column}`);
+  }
+  const result = db
+    .prepare(`UPDATE embeds SET ${column} = ? WHERE guild_id = ? AND name = ?`)
+    .run(value, guildId, name);
+  return result.changes > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Warnings
+// ---------------------------------------------------------------------------
+
+export function addWarning(guildId, userId, moderatorId, reason) {
+  const createdAt = Date.now();
+  const result = db
+    .prepare(
+      'INSERT INTO warnings (guild_id, user_id, moderator_id, reason, created_at) VALUES (?, ?, ?, ?, ?)',
+    )
+    .run(guildId, userId, moderatorId, reason, createdAt);
+  return {
+    id: Number(result.lastInsertRowid),
+    guild_id: guildId,
+    user_id: userId,
+    moderator_id: moderatorId,
+    reason,
+    created_at: createdAt,
+  };
+}
+
+export function getWarnings(guildId, userId) {
+  return db
+    .prepare(
+      'SELECT * FROM warnings WHERE guild_id = ? AND user_id = ? ORDER BY created_at ASC, id ASC',
+    )
+    .all(guildId, userId);
+}
+
+export function countWarnings(guildId, userId) {
+  const row = db
+    .prepare('SELECT COUNT(*) AS count FROM warnings WHERE guild_id = ? AND user_id = ?')
+    .get(guildId, userId);
+  return row.count;
+}
+
+export function clearWarnings(guildId, userId) {
+  const result = db
+    .prepare('DELETE FROM warnings WHERE guild_id = ? AND user_id = ?')
+    .run(guildId, userId);
+  return result.changes;
+}
+
+export default db;
