@@ -1,5 +1,5 @@
 import { Events, PermissionFlagsBits } from 'discord.js';
-import { getEmbed, getSettings } from '../database.js';
+import { getEmbed, getSettings, syncFromRemote } from '../database.js';
 import { parseMessage } from '../utils/variables.js';
 
 export const name = Events.GuildMemberRemove;
@@ -7,6 +7,7 @@ export const once = false;
 
 export async function execute(member) {
   try {
+    await syncFromRemote();
     const guild = member.guild;
     if (!guild) return;
 

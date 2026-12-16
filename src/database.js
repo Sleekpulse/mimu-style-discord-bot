@@ -193,4 +193,68 @@ export function clearWarnings(guildId, userId) {
   return result.changes;
 }
 
+// ---------------------------------------------------------------------------
+// Remote sync (Vercel/Turso is the source of truth for slash commands; the
+// gateway process mirrors it here so welcome/leave events use the same data)
+// ---------------------------------------------------------------------------
+
+export async function syncFromRemote() {
+  const token = process.env.DISCORD_TOKEN;
+  if (!token) return false;
+  const url =
+    process.env.VERCEL_SYNC_URL ||
+    'https://mimu-style-discord-bot.vercel.app/api/discord?sync=1';
+  try {
+    const res = await fetch(url, { headers: { Authorization: `Bot ${token}` } });
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (!Array.isArray(data.settings) || !Array.isArray(data.embeds) || !Array.isArray(data.warnings)) {
+      return false;
+    }
+    const replace = db.transaction(() => {
+      db.prepare('DELETE FROM guild_settings').run();
+      db.prepare('DELETE FROM embeds').run();
+      db.prepare('DELETE FROM warnings').run();
+      const insSettings = db.prepare(
+        `INSERT INTO guild_settings
+           (guild_id, greet_channel_id, greet_message, leave_channel_id, leave_message, quarantine_role_id)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      for (const s of data.settings) {
+        insSettings.run(
+          s.guild_id,
+          s.greet_channel_id ?? null,
+          s.greet_message ?? null,
+          s.leave_channel_id ?? null,
+          s.leave_message ?? null,
+          s.quarantine_role_id ?? null,
+        );
+      }
+      const insEmbed = db.prepare(
+        `INSERT INTO embeds
+           (guild_id, name, title, description, color, author_text, author_icon, footer_text, footer_icon, thumbnail, image)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const e of data.embeds) {
+        insEmbed.run(
+          e.guild_id, e.name, e.title ?? null, e.description ?? null, e.color ?? null,
+          e.author_text ?? null, e.author_icon ?? null, e.footer_text ?? null,
+          e.footer_icon ?? null, e.thumbnail ?? null, e.image ?? null,
+        );
+      }
+      const insWarning = db.prepare(
+        'INSERT INTO warnings (guild_id, user_id, moderator_id, reason, created_at) VALUES (?, ?, ?, ?, ?)',
+      );
+      for (const w of data.warnings) {
+        insWarning.run(w.guild_id, w.user_id, w.moderator_id, w.reason ?? null, Number(w.created_at));
+      }
+    });
+    replace();
+    return true;
+  } catch (error) {
+    console.error('[sync] Failed to sync from Vercel:', error.message);
+    return false;
+  }
+}
+
 export default db;

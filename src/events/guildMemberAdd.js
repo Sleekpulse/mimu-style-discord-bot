@@ -1,5 +1,5 @@
 import { Events, PermissionFlagsBits } from 'discord.js';
-import { getEmbed, getSettings } from '../database.js';
+import { getEmbed, getSettings, syncFromRemote } from '../database.js';
 import { parseMessage } from '../utils/variables.js';
 
 export const name = Events.GuildMemberAdd;
@@ -7,6 +7,7 @@ export const once = false;
 
 export async function execute(member) {
   try {
+    await syncFromRemote();
     const guild = member.guild;
     const settings = getSettings(guild.id);
     if (!settings.greet_channel_id || !settings.greet_message) return;

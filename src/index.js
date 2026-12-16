@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client, Collection, Events, GatewayIntentBits } from 'discord.js';
+import { syncFromRemote } from './database.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -51,6 +52,7 @@ async function loadEvents() {
 client.once(Events.ClientReady, (readyClient) => {
   console.log(`✅ Logged in as ${readyClient.user.tag}`);
   console.log(`   Serving ${readyClient.guilds.cache.size} guild(s)`);
+  void syncFromRemote();
 });
 
 const token = process.env.DISCORD_TOKEN;

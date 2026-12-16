@@ -763,6 +763,18 @@ function verifySignature(signatureHex, timestamp, rawBody) {
 
 export default async function handler(req, res) {
   if (req.method === 'GET') {
+    // Config sync for the gateway bot process (src/index.js), which reads a
+    // local SQLite mirror. Authenticated with the bot token itself.
+    if (String(req.url || '').includes('sync=1')) {
+      if (req.headers.authorization !== `Bot ${process.env.DISCORD_TOKEN}`) {
+        return res.status(401).json({ error: 'Unauthorized' });
+      }
+      await ensureSchema();
+      const settings = (await db().execute('SELECT * FROM guild_settings')).rows.map((r) => ({ ...r }));
+      const embeds = (await db().execute('SELECT * FROM embeds')).rows.map((r) => ({ ...r }));
+      const warnings = (await db().execute('SELECT * FROM warnings ORDER BY id ASC')).rows.map((r) => ({ ...r }));
+      return res.status(200).json({ settings, embeds, warnings });
+    }
     return res.status(200).json({
       ok: true,
       service: 'mimu-style-discord-bot',
