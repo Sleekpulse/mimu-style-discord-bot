@@ -153,6 +153,16 @@ The bot requests exactly: `Guilds`, `GuildMembers`, `GuildModeration`. Of these,
     └── bot.db                  # Created automatically (git-ignored)
 ```
 
+## Vercel (serverless) deployment — optional
+
+The gateway bot in `src/index.js` is the process that must stay running for welcome/leave member events. `api/discord.js` is an additional **serverless slash-command endpoint** for Vercel:
+
+- Storage: Turso (libSQL) via the Vercel Marketplace — same tables as the local SQLite DB.
+- Required Vercel environment variables: `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (added automatically by the Turso integration), `DISCORD_TOKEN`, and `DISCORD_PUBLIC_KEY` (Developer Portal → General Information → Public Key).
+- Set the app's **Interactions Endpoint URL** to `https://<your-domain>/api/discord`. Discord delivers each interaction to *either* the gateway *or* the endpoint, not both — so with the endpoint set, slash commands are answered by Vercel and the gateway process only handles member join/leave events (with its own local database).
+
+`public/index.html` is a small landing page served at `/`.
+
 ## Troubleshooting
 
 - **`DISCORD_TOKEN is not set`** — copy `.env.example` to `.env` and fill it in, then restart.

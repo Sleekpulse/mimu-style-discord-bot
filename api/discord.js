@@ -1,0 +1,813 @@
+import crypto from 'node:crypto';
+import { createClient } from '@libsql/client';
+import { parseEmbed, parseMessage } from '../src/utils/variables.js';
+import { parseDuration } from '../src/commands/timeout.js';
+
+// Serverless slash-command handler for Vercel (Discord Interactions Endpoint).
+// The gateway bot in src/index.js remains the process that delivers
+// welcome/leave member events; this file only answers slash commands over
+// HTTP using Turso (libSQL) for storage and the Discord REST API for actions.
+
+const PERM = {
+  KICK: 2n,
+  BAN: 4n,
+  ADMINISTRATOR: 8n,
+  MANAGE_GUILD: 32n,
+  MANAGE_ROLES: 268435456n,
+  MODERATE: 1n << 40n,
+};
+const MAX_TIMEOUT_MS = 28 * 24 * 60 * 60 * 1000;
+const MIN_TIMEOUT_MS = 60 * 1000;
+
+// ---------------------------------------------------------------------------
+// Turso / libSQL storage (same tables as src/database.js)
+// ---------------------------------------------------------------------------
+
+let client = null;
+let schemaReady = false;
+
+function db() {
+  if (!client) {
+    client = createClient({
+      url: process.env.TURSO_DATABASE_URL,
+      authToken: process.env.TURSO_AUTH_TOKEN,
+    });
+  }
+  return client;
+}
+
+async function ensureSchema() {
+  if (schemaReady) return;
+  await db().executeMultiple(`
+    CREATE TABLE IF NOT EXISTS guild_settings (
+      guild_id TEXT PRIMARY KEY,
+      greet_channel_id TEXT,
+      greet_message TEXT,
+      leave_channel_id TEXT,
+      leave_message TEXT,
+      quarantine_role_id TEXT
+    );
+    CREATE TABLE IF NOT EXISTS embeds (
+      guild_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      title TEXT,
+      description TEXT,
+      color TEXT,
+      author_text TEXT,
+      author_icon TEXT,
+      footer_text TEXT,
+      footer_icon TEXT,
+      thumbnail TEXT,
+      image TEXT,
+      PRIMARY KEY (guild_id, name)
+    );
+    CREATE TABLE IF NOT EXISTS warnings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      guild_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      moderator_id TEXT NOT NULL,
+      reason TEXT,
+      created_at INTEGER NOT NULL
+    );
+  `);
+  schemaReady = true;
+}
+
+async function getSettings(guildId) {
+  await ensureSchema();
+  const res = await db().execute({ sql: 'SELECT * FROM guild_settings WHERE guild_id = ?', args: [guildId] });
+  const row = res.rows[0];
+  return row
+    ? { ...row }
+    : {
+        guild_id: guildId,
+        greet_channel_id: null,
+        greet_message: null,
+        leave_channel_id: null,
+        leave_message: null,
+        quarantine_role_id: null,
+      };
+}
+
+const SETTING_COLUMNS = new Set([
+  'greet_channel_id', 'greet_message', 'leave_channel_id', 'leave_message', 'quarantine_role_id',
+]);
+
+async function setSetting(guildId, column, value) {
+  if (!SETTING_COLUMNS.has(column)) throw new Error(`Bad column ${column}`);
+  await ensureSchema();
+  await db().execute({
+    sql: `INSERT INTO guild_settings (guild_id, ${column}) VALUES (?, ?)
+          ON CONFLICT(guild_id) DO UPDATE SET ${column} = excluded.${column}`,
+    args: [guildId, value],
+  });
+}
+
+async function createEmbed(guildId, name) {
+  await ensureSchema();
+  const res = await db().execute({
+    sql: 'INSERT OR IGNORE INTO embeds (guild_id, name) VALUES (?, ?)',
+    args: [guildId, name],
+  });
+  return res.rowsAffected > 0;
+}
+
+async function getEmbed(guildId, name) {
+  await ensureSchema();
+  const res = await db().execute({
+    sql: 'SELECT * FROM embeds WHERE guild_id = ? AND name = ?',
+    args: [guildId, name],
+  });
+  return res.rows[0] ? { ...res.rows[0] } : null;
+}
+
+async function listEmbeds(guildId) {
+  await ensureSchema();
+  const res = await db().execute({
+    sql: 'SELECT name FROM embeds WHERE guild_id = ? ORDER BY name ASC',
+    args: [guildId],
+  });
+  return res.rows.map((r) => r.name);
+}
+
+async function deleteEmbed(guildId, name) {
+  await ensureSchema();
+  const res = await db().execute({
+    sql: 'DELETE FROM embeds WHERE guild_id = ? AND name = ?',
+    args: [guildId, name],
+  });
+  return res.rowsAffected > 0;
+}
+
+const EMBED_COLUMNS = new Set([
+  'title', 'description', 'color', 'author_text', 'author_icon',
+  'footer_text', 'footer_icon', 'thumbnail', 'image',
+]);
+
+async function updateEmbedField(guildId, name, column, value) {
+  if (!EMBED_COLUMNS.has(column)) throw new Error(`Bad column ${column}`);
+  await ensureSchema();
+  await db().execute({
+    sql: `UPDATE embeds SET ${column} = ? WHERE guild_id = ? AND name = ?`,
+    args: [value, guildId, name],
+  });
+}
+
+async function addWarning(guildId, userId, moderatorId, reason) {
+  await ensureSchema();
+  await db().execute({
+    sql: 'INSERT INTO warnings (guild_id, user_id, moderator_id, reason, created_at) VALUES (?, ?, ?, ?, ?)',
+    args: [guildId, userId, moderatorId, reason, Date.now()],
+  });
+}
+
+async function getWarnings(guildId, userId) {
+  await ensureSchema();
+  const res = await db().execute({
+    sql: 'SELECT * FROM warnings WHERE guild_id = ? AND user_id = ? ORDER BY created_at ASC, id ASC',
+    args: [guildId, userId],
+  });
+  return res.rows.map((r) => ({ ...r }));
+}
+
+async function countWarnings(guildId, userId) {
+  const warnings = await getWarnings(guildId, userId);
+  return warnings.length;
+}
+
+async function clearWarnings(guildId, userId) {
+  await ensureSchema();
+  const res = await db().execute({
+    sql: 'DELETE FROM warnings WHERE guild_id = ? AND user_id = ?',
+    args: [guildId, userId],
+  });
+  return res.rowsAffected;
+}
+
+// ---------------------------------------------------------------------------
+// Discord REST + permission / hierarchy helpers
+// ---------------------------------------------------------------------------
+
+async function discordApi(path, { method = 'GET', body, headers = {} } = {}) {
+  const res = await fetch(`https://discord.com/api/v10${path}`, {
+    method,
+    headers: {
+      Authorization: `Bot ${process.env.DISCORD_TOKEN}`,
+      'Content-Type': 'application/json',
+      ...headers,
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  if (!res.ok) {
+    const err = new Error(json?.message || `Discord API error ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return json;
+}
+
+function hasPerm(member, bit) {
+  if (!member) return false;
+  try {
+    const perms = BigInt(member.permissions || '0');
+    return (perms & PERM.ADMINISTRATOR) !== 0n || (perms & bit) !== 0n;
+  } catch {
+    return false;
+  }
+}
+
+async function fetchModerationContext(interaction, targetId) {
+  const guildId = interaction.guild_id;
+  const [me, guild, roles, targetMember, botMember] = await Promise.all([
+    discordApi('/users/@me').catch(() => null),
+    discordApi(`/guilds/${guildId}`).catch(() => null),
+    discordApi(`/guilds/${guildId}/roles`).catch(() => []),
+    discordApi(`/guilds/${guildId}/members/${targetId}`).catch(() => null),
+    discordApi(`/users/@me/guilds/${guildId}/member`).catch(() => null),
+  ]);
+
+  const rolePos = (roleIds = []) =>
+    (roleIds || []).reduce((max, id) => {
+      const role = (roles || []).find((r) => r.id === id);
+      return role ? Math.max(max, role.position) : max;
+    }, 0);
+
+  let error = null;
+  const callerId = interaction.member?.user?.id;
+  if (targetId === callerId) {
+    error = 'You cannot moderate yourself.';
+  } else if (me && targetId === me.id) {
+    error = 'I cannot moderate myself.';
+  } else if (guild?.owner_id === targetId) {
+    error = 'The server owner cannot be moderated.';
+  } else if (targetMember && guild?.owner_id !== callerId) {
+    if (rolePos(targetMember.roles) >= rolePos(interaction.member?.roles)) {
+      error = 'You cannot moderate a member with an equal or higher role than yours.';
+    }
+  }
+  if (!error && botMember && targetMember) {
+    if (rolePos(targetMember.roles) >= rolePos(botMember.roles)) {
+      error = 'I cannot moderate a member with an equal or higher role than mine.';
+    }
+  }
+
+  return { me, guild, roles: roles || [], targetMember, botMember, error, rolePos };
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+
+const ephemeral = (content, embeds) => ({ content, embeds, flags: 64 });
+
+function userCtx(user) {
+  if (!user) return null;
+  return {
+    id: user.id,
+    username: user.username,
+    globalName: user.global_name ?? null,
+    displayAvatarURL: () =>
+      user.avatar
+        ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png?size=1024`
+        : `https://cdn.discordapp.com/embed/avatars/${Number(BigInt(user.id) >> 22n) % 6}.png`,
+  };
+}
+
+async function guildCtx(guildId) {
+  let guild = null;
+  try {
+    guild = await discordApi(`/guilds/${guildId}?with_counts=true`);
+  } catch {
+    guild = null;
+  }
+  return {
+    id: guildId,
+    name: guild?.name,
+    memberCount: guild?.approximate_member_count ?? guild?.member_count ?? null,
+    iconURL: () =>
+      guild?.icon ? `https://cdn.discordapp.com/icons/${guildId}/${guild.icon}.png?size=1024` : null,
+  };
+}
+
+async function parseMessageWithDb(message, ctx, guildId) {
+  const names = [...String(message).matchAll(/\{embed:([^}]+)\}/g)].map((m) => m[1].trim());
+  const cache = new Map();
+  for (const name of new Set(names)) {
+    const row = await getEmbed(guildId, name);
+    if (row) cache.set(name, row);
+  }
+  const parsed = parseMessage(message, ctx, (n) => cache.get(n) ?? null);
+  return { content: parsed.content ?? undefined, embeds: parsed.embeds.map((e) => e.toJSON()) };
+}
+
+async function previewEmbed(interaction, row) {
+  const guild = await guildCtx(interaction.guild_id);
+  return parseEmbed(row, { user: userCtx(interaction.member?.user), guild }).toJSON();
+}
+
+function normalizeHex(input) {
+  const raw = String(input).trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{3}$/.test(raw)) return `#${raw.split('').map((c) => c + c).join('').toUpperCase()}`;
+  if (/^[0-9a-fA-F]{6}$/.test(raw)) return `#${raw.toUpperCase()}`;
+  return null;
+}
+
+function flattenOptions(data) {
+  let group = null;
+  let sub = null;
+  const opts = new Map();
+  const options = data.options || [];
+  if (options.length === 1 && options[0].type === 2) {
+    group = options[0].name;
+    const inner = options[0].options?.[0];
+    if (inner) {
+      sub = inner.name;
+      for (const o of inner.options || []) opts.set(o.name, o.value);
+    }
+  } else if (options.length === 1 && options[0].type === 1) {
+    sub = options[0].name;
+    for (const o of options[0].options || []) opts.set(o.name, o.value);
+  } else {
+    for (const o of options) opts.set(o.name, o.value);
+  }
+  return { group, sub, opts };
+}
+
+function formatDuration(ms) {
+  const s = Math.round(ms / 1000);
+  if (s % 86400 === 0) return `${s / 86400}d`;
+  if (s % 3600 === 0) return `${s / 3600}h`;
+  if (s % 60 === 0) return `${s / 60}m`;
+  return `${s}s`;
+}
+
+// ---------------------------------------------------------------------------
+// Command handlers (mirror src/commands/*)
+// ---------------------------------------------------------------------------
+
+async function handleEmbed(interaction, group, sub, opts) {
+  const guildId = interaction.guild_id;
+  if (!hasPerm(interaction.member, PERM.MANAGE_GUILD)) {
+    return ephemeral('You need the **Manage Server** permission to use this command.');
+  }
+
+  if (!group && sub === 'create') {
+    const name = String(opts.get('name') || '').trim();
+    if (!name) return ephemeral('Please provide a non-empty embed name.');
+    if (!(await createEmbed(guildId, name))) {
+      return ephemeral(`An embed named \`${name}\` already exists. Use \`/embed edit\` to change it or \`/embed delete\` to remove it.`);
+    }
+    return ephemeral(`✅ Created embed \`${name}\`.\nAdd fields with e.g. \`/embed edit title embed:${name} title:Hello {user_name}\`.`);
+  }
+
+  if (!group && sub === 'show') {
+    const name = String(opts.get('name') || '').trim();
+    const row = await getEmbed(guildId, name);
+    if (!row) return ephemeral(`No embed named \`${name}\` exists in this server.`);
+    return ephemeral(undefined, [await previewEmbed(interaction, row)]);
+  }
+
+  if (!group && sub === 'delete') {
+    const name = String(opts.get('name') || '').trim();
+    if (!(await deleteEmbed(guildId, name))) return ephemeral(`No embed named \`${name}\` exists in this server.`);
+    return ephemeral(`🗑️ Deleted embed \`${name}\`.`);
+  }
+
+  if (!group && sub === 'list') {
+    const names = await listEmbeds(guildId);
+    if (names.length === 0) {
+      return ephemeral('This server has no saved embeds yet. Create one with `/embed create name:<name>`.');
+    }
+    return ephemeral(undefined, [{
+      title: 'Saved embeds',
+      color: 0x5865f2,
+      description: names.map((n) => `\`${n}\``).join('\n'),
+    }]);
+  }
+
+  if (group === 'edit') {
+    const name = String(opts.get('embed') || '').trim();
+    if (!(await getEmbed(guildId, name))) {
+      return ephemeral(`No embed named \`${name}\` exists. Create it first with \`/embed create name:${name}\`.`);
+    }
+    let label = sub;
+    if (sub === 'author' || sub === 'footer') {
+      const text = opts.get('text');
+      const icon = opts.get('icon');
+      if (text === undefined && icon === undefined) {
+        return ephemeral(`Provide at least a \`text\` or an \`icon\` to update the ${sub} of \`${name}\`.`);
+      }
+      if (text !== undefined) await updateEmbedField(guildId, name, `${sub}_text`, text);
+      if (icon !== undefined) await updateEmbedField(guildId, name, `${sub}_icon`, icon);
+    } else if (sub === 'title' || sub === 'description') {
+      await updateEmbedField(guildId, name, sub, opts.get(sub));
+    } else if (sub === 'color') {
+      const normalized = normalizeHex(opts.get('color'));
+      if (!normalized) return ephemeral('Invalid colour. Use a hex code such as `#5865F2` or `5865F2`.');
+      await updateEmbedField(guildId, name, 'color', normalized);
+    } else if (sub === 'thumbnail' || sub === 'image') {
+      const value = String(opts.get('image'));
+      await updateEmbedField(guildId, name, sub, /^(clear|none)$/i.test(value.trim()) ? null : value);
+    } else {
+      return ephemeral('Unknown subcommand.');
+    }
+    const row = await getEmbed(guildId, name);
+    return ephemeral(`✅ Updated the **${label}** of embed \`${name}\`. Preview:`, [await previewEmbed(interaction, row)]);
+  }
+
+  return ephemeral('Unknown subcommand.');
+}
+
+async function handleSet(interaction, group, sub, opts) {
+  const guildId = interaction.guild_id;
+  if (!hasPerm(interaction.member, PERM.MANAGE_GUILD)) {
+    return ephemeral('You need the **Manage Server** permission to use this command.');
+  }
+  if (group === 'greet' && sub === 'channel') {
+    await setSetting(guildId, 'greet_channel_id', opts.get('channel'));
+    return ephemeral(`✅ Welcome messages will now be sent in <#${opts.get('channel')}>.`);
+  }
+  if (group === 'greet' && sub === 'message') {
+    await setSetting(guildId, 'greet_message', opts.get('message'));
+    return ephemeral('✅ Welcome message updated. Test it with `/test greet`.');
+  }
+  if (group === 'leave' && sub === 'channel') {
+    await setSetting(guildId, 'leave_channel_id', opts.get('channel'));
+    return ephemeral(`✅ Leave messages will now be sent in <#${opts.get('channel')}>.`);
+  }
+  if (group === 'leave' && sub === 'message') {
+    await setSetting(guildId, 'leave_message', opts.get('message'));
+    return ephemeral('✅ Leave message updated. Test it with `/test leave`.');
+  }
+  if (group === 'quarantine' && sub === 'role') {
+    const roleId = opts.get('role');
+    if (!roleId || roleId === guildId) {
+      return ephemeral('Please choose a real role (not @everyone) as the quarantine role.');
+    }
+    await setSetting(guildId, 'quarantine_role_id', roleId);
+    return ephemeral(`✅ <@&${roleId}> will now be assigned automatically to members who reach **3 warnings**.\nMake sure my role is above it in Role settings and that I have the **Manage Roles** permission.`);
+  }
+  return ephemeral('Unknown subcommand.');
+}
+
+async function handleTest(interaction, sub) {
+  const guildId = interaction.guild_id;
+  if (!hasPerm(interaction.member, PERM.MANAGE_GUILD)) {
+    return ephemeral('You need the **Manage Server** permission to use this command.');
+  }
+  const settings = await getSettings(guildId);
+  const isGreet = sub === 'greet';
+  const label = isGreet ? 'greet' : 'leave';
+  const channelId = isGreet ? settings.greet_channel_id : settings.leave_channel_id;
+  const message = isGreet ? settings.greet_message : settings.leave_message;
+  if (!channelId) return ephemeral(`No ${label} channel is set. Use \`/set ${label} channel channel:<#channel>\` first.`);
+  if (!message) return ephemeral(`No ${label} message is set. Use \`/set ${label} message message:<text>\` first.`);
+
+  const guild = await guildCtx(guildId);
+  const payload = await parseMessageWithDb(message, { user: userCtx(interaction.member?.user), guild }, guildId);
+  const body = {};
+  if (payload.content) body.content = payload.content;
+  if (payload.embeds.length) body.embeds = payload.embeds;
+  if (!body.content && !body.embeds) {
+    return ephemeral(`The configured ${label} message is empty after parsing (check any \`{embed:name}\` tags).`);
+  }
+  try {
+    await discordApi(`/channels/${channelId}/messages`, { method: 'POST', body });
+  } catch {
+    return ephemeral(`I could not send a message in <#${channelId}>. Make sure I have the **View Channel** and **Send Messages** permissions there.`);
+  }
+  return ephemeral(`✅ Sent a test ${label} message to <#${channelId}>.`);
+}
+
+async function handleWarn(interaction, sub, opts) {
+  const guildId = interaction.guild_id;
+  if (!hasPerm(interaction.member, PERM.MODERATE)) {
+    return ephemeral('You need the **Timeout Members** (Moderate Members) permission to use this command.');
+  }
+  const targetId = opts.get('user');
+  const targetName = interaction.data.resolved?.users?.[targetId]?.username || targetId;
+
+  if (sub === 'list') {
+    const warnings = await getWarnings(guildId, targetId);
+    if (warnings.length === 0) return ephemeral(`<@${targetId}> has no warnings in this server.`);
+    const description = warnings
+      .map((w, i) => {
+        const when = Math.floor(Number(w.created_at) / 1000);
+        return `**${i + 1}.** <t:${when}:R> (<t:${when}:f>) by <@${w.moderator_id}>\n${w.reason ?? 'No reason given'}`;
+      })
+      .join('\n\n')
+      .slice(0, 4096);
+    return ephemeral(undefined, [{
+      title: `Warnings for ${targetName}`,
+      color: 0xfee75c,
+      description,
+      footer: { text: `Total warnings: ${warnings.length}` },
+    }]);
+  }
+
+  if (sub === 'clear') {
+    const deleted = await clearWarnings(guildId, targetId);
+    return ephemeral(undefined, [{
+      title: 'Warnings Cleared',
+      color: 0x57f287,
+      description: deleted > 0
+        ? `Cleared **${deleted}** warning(s) for <@${targetId}>.`
+        : `<@${targetId}> had no warnings to clear.`,
+    }]);
+  }
+
+  if (sub === 'add') {
+    const reason = opts.get('reason');
+    const ctx = await fetchModerationContext(interaction, targetId);
+    if (ctx.error) return ephemeral(ctx.error);
+
+    await addWarning(guildId, targetId, interaction.member.user.id, reason);
+    const total = await countWarnings(guildId, targetId);
+
+    const embed = {
+      title: '⚠️ Member Warned',
+      color: 0xfee75c,
+      fields: [
+        { name: 'User', value: `<@${targetId}> (\`${targetName}\`)`, inline: true },
+        { name: 'Warnings', value: String(total), inline: true },
+        { name: 'Reason', value: reason },
+      ],
+      footer: { text: `Warned by ${interaction.member.user.username}` },
+      timestamp: new Date().toISOString(),
+    };
+
+    if (total >= 3) {
+      const settings = await getSettings(guildId);
+      const roleId = settings.quarantine_role_id;
+      if (!roleId) {
+        embed.fields.push({
+          name: 'Auto-Quarantine',
+          value: 'This member has reached 3 warnings, but no quarantine role is set. Configure one with `/set quarantine role role:<@role>`.',
+        });
+      } else {
+        const role = ctx.roles.find((r) => r.id === roleId) || null;
+        if (!role) {
+          embed.fields.push({
+            name: 'Auto-Quarantine',
+            value: 'The configured quarantine role no longer exists. Set a new one with `/set quarantine role role:<@role>`.',
+          });
+        } else if (!ctx.targetMember) {
+          embed.fields.push({
+            name: 'Auto-Quarantine',
+            value: `<@&${roleId}> is configured, but this user is not currently a member of the server, so the role could not be assigned.`,
+          });
+        } else if ((ctx.targetMember.roles || []).includes(roleId)) {
+          embed.fields.push({
+            name: 'Auto-Quarantine',
+            value: `<@${targetId}> already has the quarantine role <@&${roleId}>.`,
+          });
+        } else if (!hasPerm(ctx.botMember, PERM.MANAGE_ROLES)) {
+          embed.fields.push({
+            name: 'Auto-Quarantine',
+            value: `This member reached 3 warnings, but I do not have the **Manage Roles** permission, so I could not assign <@&${roleId}>.`,
+          });
+        } else if (ctx.botMember && role.position >= ctx.rolePos(ctx.botMember.roles)) {
+          embed.fields.push({
+            name: 'Auto-Quarantine',
+            value: `This member reached 3 warnings, but <@&${roleId}> is above my highest role, so I could not assign it. Move my role above it in Server Settings → Roles.`,
+          });
+        } else {
+          try {
+            await discordApi(`/guilds/${guildId}/members/${targetId}/roles/${roleId}`, {
+              method: 'PUT',
+              headers: { 'X-Audit-Log-Reason': 'Auto-quarantine: reached 3 warnings' },
+            });
+            embed.fields.push({
+              name: 'Auto-Quarantine',
+              value: `🚨 <@${targetId}> has been quarantined with <@&${roleId}> for reaching 3 warnings.`,
+            });
+          } catch {
+            embed.fields.push({
+              name: 'Auto-Quarantine',
+              value: `This member reached 3 warnings, but I could not assign <@&${roleId}>. Check my role hierarchy and permissions.`,
+            });
+          }
+        }
+      }
+    }
+    return ephemeral(undefined, [embed]);
+  }
+
+  return ephemeral('Unknown subcommand.');
+}
+
+async function handleKick(interaction, opts) {
+  const guildId = interaction.guild_id;
+  if (!hasPerm(interaction.member, PERM.KICK)) {
+    return ephemeral('You need the **Kick Members** permission to use this command.');
+  }
+  const targetId = opts.get('user');
+  const reason = opts.get('reason') ?? 'No reason provided';
+  const ctx = await fetchModerationContext(interaction, targetId);
+  if (ctx.error) return ephemeral(ctx.error);
+  if (!hasPerm(ctx.botMember, PERM.KICK)) return ephemeral('I need the **Kick Members** permission to kick members.');
+  if (!ctx.targetMember) return ephemeral(`<@${targetId}> is not a member of this server, so they cannot be kicked.`);
+  try {
+    await discordApi(`/guilds/${guildId}/members/${targetId}`, { method: 'DELETE', body: { reason } });
+  } catch {
+    return ephemeral('I could not kick that member. Check my role hierarchy and **Kick Members** permission.');
+  }
+  const targetName = interaction.data.resolved?.users?.[targetId]?.username || targetId;
+  return ephemeral(undefined, [{
+    title: '👢 Member Kicked',
+    color: 0xed4245,
+    fields: [
+      { name: 'User', value: `<@${targetId}> (\`${targetName}\`)`, inline: true },
+      { name: 'Kicked by', value: `<@${interaction.member.user.id}>`, inline: true },
+      { name: 'Reason', value: reason },
+    ],
+    timestamp: new Date().toISOString(),
+  }]);
+}
+
+async function handleBan(interaction, opts) {
+  const guildId = interaction.guild_id;
+  if (!hasPerm(interaction.member, PERM.BAN)) {
+    return ephemeral('You need the **Ban Members** permission to use this command.');
+  }
+  const targetId = opts.get('user');
+  const reason = opts.get('reason') ?? 'No reason provided';
+  const deleteDays = opts.get('delete_days') ?? 0;
+  const ctx = await fetchModerationContext(interaction, targetId);
+  if (ctx.error) return ephemeral(ctx.error);
+  if (!hasPerm(ctx.botMember, PERM.BAN)) return ephemeral('I need the **Ban Members** permission to ban members.');
+  try {
+    await discordApi(`/guilds/${guildId}/bans/${targetId}`, {
+      method: 'PUT',
+      body: { delete_message_seconds: deleteDays * 86400, reason },
+    });
+  } catch {
+    return ephemeral('I could not ban that user. Check my role hierarchy and **Ban Members** permission.');
+  }
+  const targetName = interaction.data.resolved?.users?.[targetId]?.username || targetId;
+  return ephemeral(undefined, [{
+    title: '🔨 Member Banned',
+    color: 0xed4245,
+    fields: [
+      { name: 'User', value: `<@${targetId}> (\`${targetName}\`)`, inline: true },
+      { name: 'Banned by', value: `<@${interaction.member.user.id}>`, inline: true },
+      { name: 'Messages deleted', value: `${deleteDays} day(s)`, inline: true },
+      { name: 'Reason', value: reason },
+    ],
+    timestamp: new Date().toISOString(),
+  }]);
+}
+
+async function handleTimeout(interaction, opts) {
+  const guildId = interaction.guild_id;
+  if (!hasPerm(interaction.member, PERM.MODERATE)) {
+    return ephemeral('You need the **Timeout Members** permission to use this command.');
+  }
+  const targetId = opts.get('user');
+  const reason = opts.get('reason') ?? 'No reason provided';
+  const durationMs = parseDuration(opts.get('duration') || '');
+  if (durationMs == null) return ephemeral('Invalid duration. Use values like `10m`, `1h`, `1d`, or `7d`.');
+  if (durationMs < MIN_TIMEOUT_MS) return ephemeral('Duration must be at least **1 minute** (Discord minimum).');
+  if (durationMs > MAX_TIMEOUT_MS) return ephemeral('Duration cannot exceed **28 days** (Discord maximum).');
+
+  const ctx = await fetchModerationContext(interaction, targetId);
+  if (ctx.error) return ephemeral(ctx.error);
+  if (!hasPerm(ctx.botMember, PERM.MODERATE)) return ephemeral('I need the **Timeout Members** permission to timeout members.');
+  if (!ctx.targetMember) return ephemeral(`<@${targetId}> is not a member of this server, so they cannot be timed out.`);
+
+  try {
+    await discordApi(`/guilds/${guildId}/members/${targetId}`, {
+      method: 'PATCH',
+      body: { communication_disabled_until: new Date(Date.now() + durationMs).toISOString(), reason },
+    });
+  } catch {
+    return ephemeral('I could not timeout that member. Check my role hierarchy and **Timeout Members** permission.');
+  }
+
+  const targetName = interaction.data.resolved?.users?.[targetId]?.username || targetId;
+  const until = Math.floor((Date.now() + durationMs) / 1000);
+  return ephemeral(undefined, [{
+    title: '⏱️ Member Timed Out',
+    color: 0xfee75c,
+    fields: [
+      { name: 'User', value: `<@${targetId}> (\`${targetName}\`)`, inline: true },
+      { name: 'Duration', value: formatDuration(durationMs), inline: true },
+      { name: 'Until', value: `<t:${until}:F> (<t:${until}:R>)`, inline: true },
+      { name: 'Reason', value: reason },
+    ],
+    timestamp: new Date().toISOString(),
+  }]);
+}
+
+async function handleCommand(interaction) {
+  const data = interaction.data || {};
+  const { group, sub, opts } = flattenOptions(data);
+
+  if (!interaction.guild_id) return ephemeral('This command can only be used in a server.');
+
+  switch (data.name) {
+    case 'embed':
+      return handleEmbed(interaction, group, sub, opts);
+    case 'set':
+      return handleSet(interaction, group, sub, opts);
+    case 'test':
+      return handleTest(interaction, sub);
+    case 'warn':
+      return handleWarn(interaction, sub, opts);
+    case 'kick':
+      return handleKick(interaction, opts);
+    case 'ban':
+      return handleBan(interaction, opts);
+    case 'timeout':
+      return handleTimeout(interaction, opts);
+    default:
+      return ephemeral('Unknown command.');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Vercel function entry (Discord Interactions Endpoint)
+// ---------------------------------------------------------------------------
+
+async function readRawBody(req) {
+  if (Buffer.isBuffer(req.body)) return req.body;
+  if (typeof req.body === 'string') return Buffer.from(req.body);
+  if (req.body && typeof req.body === 'object') return Buffer.from(JSON.stringify(req.body));
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+
+function verifySignature(signatureHex, timestamp, rawBody) {
+  const publicKeyHex = process.env.DISCORD_PUBLIC_KEY;
+  if (!publicKeyHex || !signatureHex || !timestamp) return false;
+  try {
+    const der = Buffer.concat([
+      Buffer.from('302a300506032b6570032100', 'hex'),
+      Buffer.from(publicKeyHex, 'hex'),
+    ]);
+    const key = crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+    const message = Buffer.concat([Buffer.from(timestamp), rawBody]);
+    return crypto.verify(null, message, key, Buffer.from(signatureHex, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
+export default async function handler(req, res) {
+  if (req.method === 'GET') {
+    return res.status(200).json({
+      ok: true,
+      service: 'mimu-style-discord-bot',
+      note: 'Slash commands are served here. Welcome/leave member events require the gateway bot process (src/index.js).',
+    });
+  }
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  let raw;
+  try {
+    raw = await readRawBody(req);
+  } catch {
+    raw = Buffer.alloc(0);
+  }
+
+  let interaction;
+  try {
+    interaction = JSON.parse(raw.toString('utf8'));
+  } catch {
+    return res.status(400).json({ error: 'Invalid JSON' });
+  }
+
+  const signature = req.headers['x-signature-ed25519'];
+  const timestamp = req.headers['x-signature-timestamp'];
+  if (!verifySignature(signature, timestamp, raw)) {
+    return res.status(401).json({ error: 'Invalid request signature' });
+  }
+
+  if (interaction.type === 1) {
+    return res.status(200).json({ type: 1 }); // PONG
+  }
+  if (interaction.type !== 2) {
+    return res.status(200).json({ type: 1 });
+  }
+
+  try {
+    const data = await handleCommand(interaction);
+    return res.status(200).json({ type: 4, data });
+  } catch (err) {
+    console.error('[vercel-discord] command failed:', err);
+    return res.status(200).json({
+      type: 4,
+      data: { content: 'There was an error while running this command.', flags: 64 },
+    });
+  }
+}

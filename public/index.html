@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>H!throught — Mimu-style Discord Bot</title>
+    <meta name="description" content="Mimu-style Discord bot with welcome/leave embeds and moderation, served on Vercel." />
+    <style>
+      body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #1e1f22; color: #f2f3f5; display: grid; place-items: center; min-height: 100vh; }
+      main { max-width: 560px; padding: 2rem; text-align: center; }
+      h1 { font-size: 2rem; margin-bottom: .5rem; }
+      p { color: #b5bac1; line-height: 1.6; }
+      code { background: #2b2d31; padding: .15rem .4rem; border-radius: .375rem; }
+      ul { text-align: left; display: inline-block; line-height: 1.9; color: #dbdee1; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>H!throught 🤖</h1>
+      <p>Mimu-style Discord bot — welcome/leave embeds, variables like <code>{user}</code> and <code>{embed:name}</code>, plus moderation with 3-warning auto-quarantine.</p>
+      <ul>
+        <li><code>/embed</code> — create &amp; edit saved embeds</li>
+        <li><code>/set</code> — greet/leave channels &amp; quarantine role</li>
+        <li><code>/test</code> — preview welcome/leave messages</li>
+        <li><code>/warn</code> <code>/kick</code> <code>/ban</code> <code>/timeout</code> — moderation</li>
+      </ul>
+      <p>Slash commands are served by the serverless endpoint at <code>/api/discord</code>.</p>
+    </main>
+  </body>
+</html>
