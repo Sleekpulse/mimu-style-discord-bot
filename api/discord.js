@@ -233,6 +233,24 @@ async function fetchModerationContext(interaction, targetId) {
     me ? discordApi(`/guilds/${guildId}/members/${me.id}`).catch(() => null) : null,
   ]);
 
+  // REST guild-member objects have no `permissions` field for bots, so derive
+  // the bot's guild permissions by OR-ing @everyone plus its roles
+  // (an Administrator bit in any role grants everything, as Discord does).
+  let effectiveBotMember = botMember;
+  if (botMember) {
+    let perms = 0n;
+    for (const role of roles || []) {
+      if (role.id === guildId || (botMember.roles || []).includes(role.id)) {
+        try {
+          perms |= BigInt(role.permissions || '0');
+        } catch {
+          // ignore unparseable permission bits
+        }
+      }
+    }
+    effectiveBotMember = { ...botMember, permissions: perms.toString() };
+  }
+
   const rolePos = (roleIds = []) =>
     (roleIds || []).reduce((max, id) => {
       const role = (roles || []).find((r) => r.id === id);
@@ -252,13 +270,13 @@ async function fetchModerationContext(interaction, targetId) {
       error = 'You cannot moderate a member with an equal or higher role than yours.';
     }
   }
-  if (!error && botMember && targetMember) {
-    if (rolePos(targetMember.roles) >= rolePos(botMember.roles)) {
+  if (!error && effectiveBotMember && targetMember) {
+    if (rolePos(targetMember.roles) >= rolePos(effectiveBotMember.roles)) {
       error = 'I cannot moderate a member with an equal or higher role than mine.';
     }
   }
 
-  return { me, guild, roles: roles || [], targetMember, botMember, error, rolePos };
+  return { me, guild, roles: roles || [], targetMember, botMember: effectiveBotMember, error, rolePos };
 }
 
 // ---------------------------------------------------------------------------
