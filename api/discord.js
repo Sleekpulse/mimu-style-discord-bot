@@ -225,12 +225,12 @@ function hasPerm(member, bit) {
 
 async function fetchModerationContext(interaction, targetId) {
   const guildId = interaction.guild_id;
-  const [me, guild, roles, targetMember, botMember] = await Promise.all([
-    discordApi('/users/@me').catch(() => null),
+  const me = await discordApi('/users/@me').catch(() => null);
+  const [guild, roles, targetMember, botMember] = await Promise.all([
     discordApi(`/guilds/${guildId}`).catch(() => null),
     discordApi(`/guilds/${guildId}/roles`).catch(() => []),
     discordApi(`/guilds/${guildId}/members/${targetId}`).catch(() => null),
-    discordApi(`/users/@me/guilds/${guildId}/member`).catch(() => null),
+    me ? discordApi(`/guilds/${guildId}/members/${me.id}`).catch(() => null) : null,
   ]);
 
   const rolePos = (roleIds = []) =>
