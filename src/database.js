@@ -199,6 +199,7 @@ export function clearWarnings(guildId, userId) {
 // ---------------------------------------------------------------------------
 
 export async function syncFromRemote() {
+  if (process.env.DISABLE_REMOTE_SYNC === '1') return false;
   const token = process.env.DISCORD_TOKEN;
   if (!token) return false;
   const url =
