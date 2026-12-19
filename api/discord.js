@@ -1005,6 +1005,42 @@ export default async function handler(req, res) {
     return res.status(200).json({ type: 1 });
   }
 
+  // Slow moderation actions (multiple REST calls + role changes + DMs) can
+  // exceed Discord's 3-second initial-response window on a cold start, which
+  // surfaces as "The application did not respond". Defer ephemerally first,
+  // then edit the result in via the interaction followup endpoint.
+  const deferSub = flattenOptions(interaction.data || {}).sub;
+  const shouldDefer =
+    ['kick', 'ban', 'timeout'].includes(interaction.data?.name) ||
+    (interaction.data?.name === 'warn' && deferSub === 'add');
+
+  if (shouldDefer) {
+    res.status(200).json({ type: 5, data: { flags: 64 } });
+    const followupPath = `/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`;
+    const task = (async () => {
+      try {
+        const data = await handleCommand(interaction);
+        await discordApi(followupPath, {
+          method: 'PATCH',
+          body: { content: data.content, embeds: data.embeds },
+        });
+      } catch (err) {
+        console.error('[vercel-discord] deferred command failed:', err);
+        await discordApi(followupPath, {
+          method: 'PATCH',
+          body: { content: 'There was an error while running this command.' },
+        }).catch(() => {});
+      }
+    })();
+    try {
+      const { waitUntil } = await import('@vercel/functions');
+      waitUntil(task);
+    } catch {
+      await task;
+    }
+    return;
+  }
+
   try {
     const data = await handleCommand(interaction);
     return res.status(200).json({ type: 4, data });
