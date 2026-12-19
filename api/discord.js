@@ -771,6 +771,106 @@ async function handleTimeout(interaction, opts) {
   }]);
 }
 
+async function botHasChannelPerms(guildId, channel) {
+  const me = await discordApi('/users/@me').catch(() => null);
+  if (!me) return false;
+  const [roles, botMember] = await Promise.all([
+    discordApi(`/guilds/${guildId}/roles`).catch(() => []),
+    discordApi(`/guilds/${guildId}/members/${me.id}`).catch(() => null),
+  ]);
+  if (!botMember) return false;
+
+  let perms = 0n;
+  for (const role of roles || []) {
+    if (role.id === guildId || (botMember.roles || []).includes(role.id)) {
+      try {
+        perms |= BigInt(role.permissions || '0');
+      } catch {
+        // ignore unparseable permission bits
+      }
+    }
+  }
+  if ((perms & PERM.ADMINISTRATOR) !== 0n) return true;
+
+  const overwrites = channel.permission_overwrites || [];
+  const applyOverwrite = (current, ow) => {
+    if (!ow) return current;
+    try {
+      return (current & ~BigInt(ow.deny || '0')) | BigInt(ow.allow || '0');
+    } catch {
+      return current;
+    }
+  };
+  perms = applyOverwrite(perms, overwrites.find((o) => o.type === 0 && o.id === guildId));
+
+  let denyAll = 0n;
+  let allowAll = 0n;
+  for (const ow of overwrites) {
+    if (ow.type === 0 && (botMember.roles || []).includes(ow.id)) {
+      try {
+        denyAll |= BigInt(ow.deny || '0');
+        allowAll |= BigInt(ow.allow || '0');
+      } catch {
+        // ignore unparseable permission bits
+      }
+    }
+  }
+  perms = (perms & ~denyAll) | allowAll;
+  perms = applyOverwrite(perms, overwrites.find((o) => o.type === 1 && o.id === me.id));
+
+  const VIEW = 1024n;
+  const SEND = 2048n;
+  const EMBED = 16384n;
+  return (perms & VIEW) !== 0n && (perms & SEND) !== 0n && (perms & EMBED) !== 0n;
+}
+
+async function handleAnnouncement(interaction, opts) {
+  const guildId = interaction.guild_id;
+  if (!hasPerm(interaction.member, PERM.MANAGE_GUILD)) {
+    return ephemeral('You need the **Manage Server** permission to use this command.');
+  }
+
+  const channelId = opts.get('channel');
+  const message = opts.get('message');
+
+  let channel = null;
+  try {
+    channel = await discordApi(`/channels/${channelId}`);
+  } catch {
+    channel = null;
+  }
+  if (!channel || ![0, 5].includes(channel.type)) {
+    return ephemeral(`The selected channel <#${channelId}> could not be found or is not a text/announcement channel.`);
+  }
+
+  if (!(await botHasChannelPerms(guildId, channel))) {
+    return ephemeral(`I need the **View Channel**, **Send Messages**, and **Embed Links** permissions in <#${channelId}> to send an announcement there.`);
+  }
+
+  const guild = await guildCtx(guildId);
+  const payload = await parseMessageWithDb(
+    message,
+    { user: userCtx(interaction.member?.user), guild },
+    guildId,
+  );
+
+  if (!payload.content && (!payload.embeds || payload.embeds.length === 0)) {
+    return ephemeral('The announcement is empty after parsing (check any `{embed:name}` tags — the named embed may not exist).');
+  }
+
+  const body = {};
+  if (payload.content) body.content = payload.content;
+  if (payload.embeds?.length) body.embeds = payload.embeds;
+
+  try {
+    await discordApi(`/channels/${channelId}/messages`, { method: 'POST', body });
+  } catch {
+    return ephemeral(`I could not send the announcement in <#${channelId}>. Make sure I have the **View Channel**, **Send Messages**, and **Embed Links** permissions there.`);
+  }
+
+  return ephemeral(`✅ Announcement sent to <#${channelId}>.`);
+}
+
 async function handleCommand(interaction) {
   const data = interaction.data || {};
   const { group, sub, opts } = flattenOptions(data);
@@ -784,6 +884,8 @@ async function handleCommand(interaction) {
       return handleSet(interaction, group, sub, opts);
     case 'test':
       return handleTest(interaction, sub);
+    case 'announcement':
+      return handleAnnouncement(interaction, opts);
     case 'warn':
       return handleWarn(interaction, sub, opts);
     case 'kick':
