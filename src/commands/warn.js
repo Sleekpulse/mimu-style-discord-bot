@@ -56,7 +56,29 @@ function requirePermission(interaction) {
  * quarantine role was assigned) a quarantine notice. Returns true when the
  * DM was delivered, false when it could not be sent (e.g. DMs closed).
  */
-async function sendWarnDm(targetUser, guild, { reason, total, quarantinedRoleName }) {
+/**
+ * Remove every removable role except @everyone and the quarantine role.
+ * Managed roles are skipped (Discord forbids removing them); individual
+ * failures (e.g. a role above the bot) are counted, not fatal.
+ */
+async function removeOtherRoles(targetMember, quarantineRole) {
+  let removed = 0;
+  let failed = 0;
+  const roles = [...targetMember.roles.cache.values()].filter(
+    (r) => r.id !== targetMember.guild.id && r.id !== quarantineRole.id && !r.managed,
+  );
+  for (const role of roles) {
+    try {
+      await targetMember.roles.remove(role, 'Auto-quarantine: replaced by quarantine role');
+      removed++;
+    } catch {
+      failed++;
+    }
+  }
+  return { removed, failed };
+}
+
+async function sendWarnDm(targetUser, guild, { reason, total, quarantinedRoleName, rolesRemoved = 0 }) {
   const embed = new EmbedBuilder()
     .setTitle(quarantinedRoleName ? '🚨 You have been quarantined' : '⚠️ You have been warned')
     .setColor(quarantinedRoleName ? 0xed4245 : 0xfee75c)
@@ -70,7 +92,7 @@ async function sendWarnDm(targetUser, guild, { reason, total, quarantinedRoleNam
   if (quarantinedRoleName) {
     embed.addFields({
       name: 'Quarantine',
-      value: `You have been given the **${quarantinedRoleName}** role because you reached ${WARNING_LIMIT} warnings.`,
+      value: `You have been given the **${quarantinedRoleName}** role because you reached ${WARNING_LIMIT} warnings.${rolesRemoved > 0 ? ' Your other roles were removed.' : ''}`,
     });
   }
 
@@ -110,6 +132,7 @@ async function handleAdd(interaction) {
 
   // Auto-quarantine at 3+ warnings.
   let quarantinedRoleName = null;
+  let rolesRemoved = 0;
   if (total >= WARNING_LIMIT) {
     const { quarantine_role_id: quarantineRoleId } = getSettings(guildId);
 
@@ -134,9 +157,11 @@ async function handleAdd(interaction) {
         });
       } else if (check.targetMember.roles.cache.has(role.id)) {
         quarantinedRoleName = role.name;
+        const { removed, failed } = await removeOtherRoles(check.targetMember, role);
+        rolesRemoved = removed;
         embed.addFields({
           name: 'Auto-Quarantine',
-          value: `${targetUser} already has the quarantine role ${role}.`,
+          value: `${targetUser} already has the quarantine role ${role}.${removed > 0 ? ` Removed ${removed} other role(s).` : ''}${failed > 0 ? ` ${failed} role(s) could not be removed.` : ''}`,
         });
       } else if (!botHasPermission(interaction.guild, PermissionFlagsBits.ManageRoles)) {
         embed.addFields({
@@ -158,9 +183,11 @@ async function handleAdd(interaction) {
             `Auto-quarantine: reached ${WARNING_LIMIT} warnings`,
           );
           quarantinedRoleName = role.name;
+          const { removed, failed } = await removeOtherRoles(check.targetMember, role);
+          rolesRemoved = removed;
           embed.addFields({
             name: 'Auto-Quarantine',
-            value: `🚨 ${targetUser} has been quarantined with ${role} for reaching ${WARNING_LIMIT} warnings.`,
+            value: `🚨 ${targetUser} has been quarantined with ${role} for reaching ${WARNING_LIMIT} warnings.${removed > 0 ? ` Removed ${removed} other role(s).` : ''}${failed > 0 ? ` ${failed} role(s) could not be removed.` : ''}`,
           });
         } catch (error) {
           console.error('[warn] Failed to assign quarantine role:', error);
@@ -178,6 +205,7 @@ async function handleAdd(interaction) {
     reason,
     total,
     quarantinedRoleName,
+    rolesRemoved,
   });
   embed.addFields({
     name: 'DM Notification',
