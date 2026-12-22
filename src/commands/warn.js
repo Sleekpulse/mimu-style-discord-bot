@@ -10,7 +10,11 @@ import {
   getSettings,
   getWarnings,
 } from '../database.js';
-import { botHasPermission, checkCanModerate } from '../utils/moderation.js';
+import {
+  botHasPermission,
+  checkCanModerate,
+  getTargetMember,
+} from '../utils/moderation.js';
 
 const WARNING_LIMIT = 3;
 
@@ -245,7 +249,8 @@ async function handleList(interaction) {
 
 async function handleClear(interaction) {
   const targetUser = interaction.options.getUser('user');
-  const deleted = clearWarnings(interaction.guildId, targetUser.id);
+  const guildId = interaction.guildId;
+  const deleted = clearWarnings(guildId, targetUser.id);
 
   const embed = new EmbedBuilder()
     .setTitle('Warnings Cleared')
@@ -255,6 +260,62 @@ async function handleClear(interaction) {
         ? `Cleared **${deleted}** warning(s) for ${targetUser}.`
         : `${targetUser} had no warnings to clear.`,
     );
+
+  // Clearing warnings also lifts an auto-quarantine: remove the configured
+  // quarantine role when the member currently has it. (Roles stripped at
+  // quarantine time are not restored automatically.)
+  const { quarantine_role_id: quarantineRoleId } = getSettings(guildId);
+  if (quarantineRoleId) {
+    const role = interaction.guild.roles.cache.get(quarantineRoleId)
+      ?? (await interaction.guild.roles.fetch(quarantineRoleId).catch(() => null));
+    const targetMember = await getTargetMember(interaction.guild, targetUser);
+
+    if (!role) {
+      embed.addFields({
+        name: 'Quarantine Role',
+        value: 'The configured quarantine role no longer exists, so no role could be removed.',
+      });
+    } else if (!targetMember) {
+      embed.addFields({
+        name: 'Quarantine Role',
+        value: `${targetUser} is not currently a member of this server, so the quarantine role ${role} could not be removed.`,
+      });
+    } else if (targetMember.roles.cache.has(role.id)) {
+      if (role.managed) {
+        embed.addFields({
+          name: 'Quarantine Role',
+          value: `The quarantine role ${role} is a managed role and cannot be removed by the bot. Remove it manually.`,
+        });
+      } else if (!botHasPermission(interaction.guild, PermissionFlagsBits.ManageRoles)) {
+        embed.addFields({
+          name: 'Quarantine Role',
+          value: `I could not remove the quarantine role ${role} because I do not have the **Manage Roles** permission.`,
+        });
+      } else if (
+        interaction.guild.members.me &&
+        role.position >= interaction.guild.members.me.roles.highest.position
+      ) {
+        embed.addFields({
+          name: 'Quarantine Role',
+          value: `I could not remove the quarantine role ${role} because it is above my highest role. Move my role above it in Server Settings → Roles.`,
+        });
+      } else {
+        try {
+          await targetMember.roles.remove(role, 'Warnings cleared: quarantine lifted');
+          embed.addFields({
+            name: 'Quarantine Role',
+            value: `🔓 Removed the quarantine role ${role} from ${targetUser}.`,
+          });
+        } catch (error) {
+          console.error('[warn] Failed to remove quarantine role on clear:', error);
+          embed.addFields({
+            name: 'Quarantine Role',
+            value: `I could not remove the quarantine role ${role}. Check my role hierarchy and permissions, or remove it manually.`,
+          });
+        }
+      }
+    }
+  }
 
   await interaction.reply({ embeds: [embed], ephemeral: true });
 }

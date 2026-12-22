@@ -584,13 +584,74 @@ async function handleWarn(interaction, sub, opts) {
 
   if (sub === 'clear') {
     const deleted = await clearWarnings(guildId, targetId);
-    return ephemeral(undefined, [{
+
+    const embed = {
       title: 'Warnings Cleared',
       color: 0x57f287,
       description: deleted > 0
         ? `Cleared **${deleted}** warning(s) for <@${targetId}>.`
         : `<@${targetId}> had no warnings to clear.`,
-    }]);
+    };
+
+    // Clearing warnings also lifts an auto-quarantine: remove the configured
+    // quarantine role when the member currently has it. (Roles stripped at
+    // quarantine time are not restored automatically.) Hierarchy errors from
+    // fetchModerationContext are intentionally ignored here — a quarantined
+    // member's highest role is usually the quarantine role itself, which can
+    // sit above the calling moderator.
+    const settings = await getSettings(guildId);
+    const quarantineRoleId = settings.quarantine_role_id;
+    if (quarantineRoleId) {
+      const ctx = await fetchModerationContext(interaction, targetId);
+      const role = ctx.roles.find((r) => r.id === quarantineRoleId) || null;
+
+      if (!role) {
+        embed.fields = [{
+          name: 'Quarantine Role',
+          value: 'The configured quarantine role no longer exists, so no role could be removed.',
+        }];
+      } else if (!ctx.targetMember) {
+        embed.fields = [{
+          name: 'Quarantine Role',
+          value: `<@${targetId}> is not currently a member of this server, so the quarantine role <@&${quarantineRoleId}> could not be removed.`,
+        }];
+      } else if ((ctx.targetMember.roles || []).includes(quarantineRoleId)) {
+        if (role.managed) {
+          embed.fields = [{
+            name: 'Quarantine Role',
+            value: `The quarantine role <@&${quarantineRoleId}> is a managed role and cannot be removed by the bot. Remove it manually.`,
+          }];
+        } else if (!hasPerm(ctx.botMember, PERM.MANAGE_ROLES)) {
+          embed.fields = [{
+            name: 'Quarantine Role',
+            value: `I could not remove the quarantine role <@&${quarantineRoleId}> because I do not have the **Manage Roles** permission.`,
+          }];
+        } else if (ctx.botMember && role.position >= ctx.rolePos(ctx.botMember.roles)) {
+          embed.fields = [{
+            name: 'Quarantine Role',
+            value: `I could not remove the quarantine role <@&${quarantineRoleId}> because it is above my highest role. Move my role above it in Server Settings → Roles.`,
+          }];
+        } else {
+          try {
+            await discordApi(`/guilds/${guildId}/members/${targetId}/roles/${quarantineRoleId}`, {
+              method: 'DELETE',
+              headers: { 'X-Audit-Log-Reason': 'Warnings cleared: quarantine lifted' },
+            });
+            embed.fields = [{
+              name: 'Quarantine Role',
+              value: `🔓 Removed the quarantine role <@&${quarantineRoleId}> from <@${targetId}>.`,
+            }];
+          } catch {
+            embed.fields = [{
+              name: 'Quarantine Role',
+              value: `I could not remove the quarantine role <@&${quarantineRoleId}>. Check my role hierarchy and permissions, or remove it manually.`,
+            }];
+          }
+        }
+      }
+    }
+
+    return ephemeral(undefined, [embed]);
   }
 
   if (sub === 'add') {
@@ -1012,7 +1073,7 @@ export default async function handler(req, res) {
   const deferSub = flattenOptions(interaction.data || {}).sub;
   const shouldDefer =
     ['kick', 'ban', 'timeout'].includes(interaction.data?.name) ||
-    (interaction.data?.name === 'warn' && deferSub === 'add');
+    (interaction.data?.name === 'warn' && (deferSub === 'add' || deferSub === 'clear'));
 
   if (shouldDefer) {
     res.status(200).json({ type: 5, data: { flags: 64 } });
