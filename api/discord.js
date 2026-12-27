@@ -866,6 +866,71 @@ async function handleBan(interaction, opts) {
   }]);
 }
 
+async function sendUnbanDmRest(targetId, guildName, reason) {
+  const embed = {
+    title: '✅ You were unbanned',
+    color: 0x57f287,
+    description: `You were unbanned from **${guildName}** and can rejoin the server.`,
+    fields: [{ name: 'Reason', value: reason }],
+    footer: { text: 'If you believe this was a mistake, please contact the staff team.' },
+  };
+  try {
+    const dm = await discordApi('/users/@me/channels', {
+      method: 'POST',
+      body: { recipient_id: targetId },
+    });
+    await discordApi(`/channels/${dm.id}/messages`, {
+      method: 'POST',
+      body: { content: `<@${targetId}>`, embeds: [embed] },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function handleUnban(interaction, opts) {
+  const guildId = interaction.guild_id;
+  if (!hasPerm(interaction.member, PERM.BAN)) {
+    return ephemeral('You need the **Ban Members** permission to use this command.');
+  }
+  const targetId = opts.get('user');
+  const reason = opts.get('reason') ?? 'No reason provided';
+  const ctx = await fetchModerationContext(interaction, targetId);
+  if (ctx.error) return ephemeral(ctx.error);
+  if (!hasPerm(ctx.botMember, PERM.BAN)) return ephemeral('I need the **Ban Members** permission to unban members.');
+
+  try {
+    await discordApi(`/guilds/${guildId}/bans/${targetId}`, {
+      method: 'DELETE',
+      body: { reason },
+    });
+  } catch {
+    return ephemeral('I could not unban that user. They may not be banned, or I lack permission — check my role hierarchy and **Ban Members** permission.');
+  }
+
+  // DM only after a successful unban, so the notice is always truthful.
+  const dmSent = await sendUnbanDmRest(targetId, ctx.guild?.name || 'this server', reason);
+
+  const targetName = interaction.data.resolved?.users?.[targetId]?.username || targetId;
+  return ephemeral(undefined, [{
+    title: '🔓 Member Unbanned',
+    color: 0x57f287,
+    fields: [
+      { name: 'User', value: `<@${targetId}> (\`${targetName}\`)`, inline: true },
+      { name: 'Unbanned by', value: `<@${interaction.member.user.id}>`, inline: true },
+      { name: 'Reason', value: reason },
+      {
+        name: 'DM Notification',
+        value: dmSent
+          ? '📩 DM sent to the user.'
+          : '📩 DM could not be delivered — the user likely has DMs closed or blocked the bot.',
+      },
+    ],
+    timestamp: new Date().toISOString(),
+  }]);
+}
+
 async function handleTimeout(interaction, opts) {
   const guildId = interaction.guild_id;
   if (!hasPerm(interaction.member, PERM.MODERATE)) {
@@ -1028,6 +1093,8 @@ async function handleCommand(interaction) {
       return handleKick(interaction, opts);
     case 'ban':
       return handleBan(interaction, opts);
+    case 'unban':
+      return handleUnban(interaction, opts);
     case 'timeout':
       return handleTimeout(interaction, opts);
     default:
@@ -1121,7 +1188,7 @@ export default async function handler(req, res) {
   // then edit the result in via the interaction followup endpoint.
   const deferSub = flattenOptions(interaction.data || {}).sub;
   const shouldDefer =
-    ['kick', 'ban', 'timeout'].includes(interaction.data?.name) ||
+    ['kick', 'ban', 'unban', 'timeout'].includes(interaction.data?.name) ||
     (interaction.data?.name === 'warn' && (deferSub === 'add' || deferSub === 'clear'));
 
   if (shouldDefer) {
