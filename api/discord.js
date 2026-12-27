@@ -866,29 +866,6 @@ async function handleBan(interaction, opts) {
   }]);
 }
 
-async function sendUnbanDmRest(targetId, guildName, reason) {
-  const embed = {
-    title: '✅ You were unbanned',
-    color: 0x57f287,
-    description: `You were unbanned from **${guildName}** and can rejoin the server.`,
-    fields: [{ name: 'Reason', value: reason }],
-    footer: { text: 'If you believe this was a mistake, please contact the staff team.' },
-  };
-  try {
-    const dm = await discordApi('/users/@me/channels', {
-      method: 'POST',
-      body: { recipient_id: targetId },
-    });
-    await discordApi(`/channels/${dm.id}/messages`, {
-      method: 'POST',
-      body: { content: `<@${targetId}>`, embeds: [embed] },
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function handleUnban(interaction, opts) {
   const guildId = interaction.guild_id;
   if (!hasPerm(interaction.member, PERM.BAN)) {
@@ -909,9 +886,6 @@ async function handleUnban(interaction, opts) {
     return ephemeral('I could not unban that user. They may not be banned, or I lack permission — check my role hierarchy and **Ban Members** permission.');
   }
 
-  // DM only after a successful unban, so the notice is always truthful.
-  const dmSent = await sendUnbanDmRest(targetId, ctx.guild?.name || 'this server', reason);
-
   const targetName = interaction.data.resolved?.users?.[targetId]?.username || targetId;
   return ephemeral(undefined, [{
     title: '🔓 Member Unbanned',
@@ -920,12 +894,6 @@ async function handleUnban(interaction, opts) {
       { name: 'User', value: `<@${targetId}> (\`${targetName}\`)`, inline: true },
       { name: 'Unbanned by', value: `<@${interaction.member.user.id}>`, inline: true },
       { name: 'Reason', value: reason },
-      {
-        name: 'DM Notification',
-        value: dmSent
-          ? '📩 DM sent to the user.'
-          : '📩 DM could not be delivered — the user likely has DMs closed or blocked the bot.',
-      },
     ],
     timestamp: new Date().toISOString(),
   }]);
