@@ -24,6 +24,27 @@ export const data = new SlashCommandBuilder()
       .setMaxValue(7),
   );
 
+/**
+ * DM the user the ban reason before banning (after a ban they may no longer
+ * share a server, which can block DMs). Returns true when delivered.
+ */
+async function sendBanDm(targetUser, guild, reason) {
+  const embed = new EmbedBuilder()
+    .setTitle('🔨 You were banned')
+    .setColor(0xed4245)
+    .setDescription(`You were banned from **${guild.name}**.`)
+    .addFields({ name: 'Reason', value: reason })
+    .setFooter({ text: 'If you believe this was a mistake, please contact the staff team.' });
+
+  try {
+    await targetUser.send({ content: `<@${targetUser.id}>`, embeds: [embed] });
+    return true;
+  } catch (error) {
+    console.error('[ban] Could not DM banned user:', error.message);
+    return false;
+  }
+}
+
 export async function execute(interaction) {
   if (!interaction.memberPermissions?.has(PermissionFlagsBits.BanMembers)) {
     await interaction.reply({
@@ -51,6 +72,8 @@ export async function execute(interaction) {
     return;
   }
 
+  const dmSent = await sendBanDm(targetUser, interaction.guild, reason);
+
   try {
     await interaction.guild.bans.create(targetUser, {
       deleteMessageSeconds: deleteDays * 24 * 60 * 60,
@@ -73,6 +96,12 @@ export async function execute(interaction) {
       { name: 'Banned by', value: `${interaction.user}`, inline: true },
       { name: 'Messages deleted', value: `${deleteDays} day(s)`, inline: true },
       { name: 'Reason', value: reason },
+      {
+        name: 'DM Notification',
+        value: dmSent
+          ? '📩 DM sent to the user with the reason.'
+          : '📩 DM could not be delivered — the user likely has DMs closed or blocked the bot.',
+      },
     )
     .setTimestamp();
 

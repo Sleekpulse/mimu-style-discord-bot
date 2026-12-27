@@ -556,6 +556,29 @@ async function sendWarnDmRest(targetId, guildName, { reason, total, quarantinedR
   }
 }
 
+async function sendRemovalDmRest(targetId, guildName, { title, reason }) {
+  const embed = {
+    title,
+    color: 0xed4245,
+    description: `You were ${title.includes('banned') ? 'banned from' : 'kicked from'} **${guildName}**.`,
+    fields: [{ name: 'Reason', value: reason }],
+    footer: { text: 'If you believe this was a mistake, please contact the staff team.' },
+  };
+  try {
+    const dm = await discordApi('/users/@me/channels', {
+      method: 'POST',
+      body: { recipient_id: targetId },
+    });
+    await discordApi(`/channels/${dm.id}/messages`, {
+      method: 'POST',
+      body: { content: `<@${targetId}>`, embeds: [embed] },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function handleWarn(interaction, sub, opts) {
   const guildId = interaction.guild_id;
   if (!hasPerm(interaction.member, PERM.MODERATE)) {
@@ -766,6 +789,13 @@ async function handleKick(interaction, opts) {
   if (ctx.error) return ephemeral(ctx.error);
   if (!hasPerm(ctx.botMember, PERM.KICK)) return ephemeral('I need the **Kick Members** permission to kick members.');
   if (!ctx.targetMember) return ephemeral(`<@${targetId}> is not a member of this server, so they cannot be kicked.`);
+
+  // DM before kicking: afterwards the user may share no server with the bot.
+  const dmSent = await sendRemovalDmRest(targetId, ctx.guild?.name || 'this server', {
+    title: '👢 You were kicked',
+    reason,
+  });
+
   try {
     await discordApi(`/guilds/${guildId}/members/${targetId}`, { method: 'DELETE', body: { reason } });
   } catch {
@@ -779,6 +809,12 @@ async function handleKick(interaction, opts) {
       { name: 'User', value: `<@${targetId}> (\`${targetName}\`)`, inline: true },
       { name: 'Kicked by', value: `<@${interaction.member.user.id}>`, inline: true },
       { name: 'Reason', value: reason },
+      {
+        name: 'DM Notification',
+        value: dmSent
+          ? '📩 DM sent to the user with the reason.'
+          : '📩 DM could not be delivered — the user likely has DMs closed or blocked the bot.',
+      },
     ],
     timestamp: new Date().toISOString(),
   }]);
@@ -795,6 +831,13 @@ async function handleBan(interaction, opts) {
   const ctx = await fetchModerationContext(interaction, targetId);
   if (ctx.error) return ephemeral(ctx.error);
   if (!hasPerm(ctx.botMember, PERM.BAN)) return ephemeral('I need the **Ban Members** permission to ban members.');
+
+  // DM before banning: afterwards the user may share no server with the bot.
+  const dmSent = await sendRemovalDmRest(targetId, ctx.guild?.name || 'this server', {
+    title: '🔨 You were banned',
+    reason,
+  });
+
   try {
     await discordApi(`/guilds/${guildId}/bans/${targetId}`, {
       method: 'PUT',
@@ -812,6 +855,12 @@ async function handleBan(interaction, opts) {
       { name: 'Banned by', value: `<@${interaction.member.user.id}>`, inline: true },
       { name: 'Messages deleted', value: `${deleteDays} day(s)`, inline: true },
       { name: 'Reason', value: reason },
+      {
+        name: 'DM Notification',
+        value: dmSent
+          ? '📩 DM sent to the user with the reason.'
+          : '📩 DM could not be delivered — the user likely has DMs closed or blocked the bot.',
+      },
     ],
     timestamp: new Date().toISOString(),
   }]);
