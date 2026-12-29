@@ -45,7 +45,10 @@ async function ensureSchema() {
       greet_message TEXT,
       leave_channel_id TEXT,
       leave_message TEXT,
-      quarantine_role_id TEXT
+      quarantine_role_id TEXT,
+      boost_channel_id TEXT,
+      boost_message TEXT,
+      booster_role_id TEXT
     );
     CREATE TABLE IF NOT EXISTS embeds (
       guild_id TEXT NOT NULL,
@@ -70,6 +73,14 @@ async function ensureSchema() {
       created_at INTEGER NOT NULL
     );
   `);
+  // Safe migrations for existing Turso databases (ignore duplicate-column).
+  for (const column of ['boost_channel_id', 'boost_message', 'booster_role_id']) {
+    try {
+      await db().execute(`ALTER TABLE guild_settings ADD COLUMN ${column} TEXT`);
+    } catch (err) {
+      if (!/duplicate column/i.test(err?.message || '')) throw err;
+    }
+  }
   schemaReady = true;
 }
 
@@ -86,11 +97,15 @@ async function getSettings(guildId) {
         leave_channel_id: null,
         leave_message: null,
         quarantine_role_id: null,
+        boost_channel_id: null,
+        boost_message: null,
+        booster_role_id: null,
       };
 }
 
 const SETTING_COLUMNS = new Set([
   'greet_channel_id', 'greet_message', 'leave_channel_id', 'leave_message', 'quarantine_role_id',
+  'boost_channel_id', 'boost_message', 'booster_role_id',
 ]);
 
 async function setSetting(guildId, column, value) {
@@ -464,6 +479,67 @@ async function handleSet(interaction, group, sub, opts) {
     await setSetting(guildId, 'leave_message', opts.get('message'));
     return ephemeral('✅ Leave message updated. Test it with `/test leave`.');
   }
+  if (group === 'boost' && sub === 'channel') {
+    const channelId = opts.get('channel');
+    let channel = null;
+    try {
+      channel = await discordApi(`/channels/${channelId}`);
+    } catch {
+      channel = null;
+    }
+    if (!channel || ![0, 5].includes(channel.type)) {
+      return ephemeral(`The selected channel <#${channelId}> could not be found or is not a text/announcement channel.`);
+    }
+    if (!(await botHasChannelPerms(guildId, channel))) {
+      return ephemeral(`I need the **View Channel**, **Send Messages**, and **Embed Links** permissions in <#${channelId}> to send boost announcements there. The boost channel was not changed.`);
+    }
+    await setSetting(guildId, 'boost_channel_id', channelId);
+    return ephemeral(`✅ Boost announcements will now be sent in <#${channelId}>.`);
+  }
+  if (group === 'boost' && sub === 'message') {
+    await setSetting(guildId, 'boost_message', opts.get('message'));
+    return ephemeral('✅ Boost announcement message updated. Test it with `/test boost`.');
+  }
+  if (group === 'booster' && sub === 'role') {
+    const roleId = opts.get('role');
+    if (!roleId || roleId === guildId) {
+      return ephemeral('Please choose a real role (not @everyone) as the booster role.');
+    }
+    const roles = await discordApi(`/guilds/${guildId}/roles`).catch(() => []);
+    const role = (roles || []).find((r) => r.id === roleId) || null;
+    if (!role) {
+      return ephemeral(`<@&${roleId}> could not be found. Please choose a role that exists in this server.`);
+    }
+    if (role.managed) {
+      return ephemeral(`<@&${roleId}> is a managed/integration role (such as the native Nitro Booster role) and cannot be assigned manually by the bot. Please choose a regular role.`);
+    }
+    const me = await discordApi('/users/@me').catch(() => null);
+    const botMember = me
+      ? await discordApi(`/guilds/${guildId}/members/${me.id}`).catch(() => null)
+      : null;
+    let botPerms = 0n;
+    let botHighest = 0;
+    for (const r of roles || []) {
+      if (r.id === guildId || (botMember?.roles || []).includes(r.id)) {
+        try {
+          botPerms |= BigInt(r.permissions || '0');
+        } catch {
+          // ignore unparseable permission bits
+        }
+        if ((botMember?.roles || []).includes(r.id)) botHighest = Math.max(botHighest, r.position);
+      }
+    }
+    const canManageRoles =
+      (botPerms & PERM.ADMINISTRATOR) !== 0n || (botPerms & PERM.MANAGE_ROLES) !== 0n;
+    if (!canManageRoles) {
+      return ephemeral(`I do not have the **Manage Roles** permission, so I cannot assign <@&${roleId}> automatically. The booster role was not changed.`);
+    }
+    if (role.position >= botHighest) {
+      return ephemeral(`<@&${roleId}> is above (or equal to) my highest role, so I cannot assign it. Move my role above it in Server Settings → Roles. The booster role was not changed.`);
+    }
+    await setSetting(guildId, 'booster_role_id', roleId);
+    return ephemeral(`✅ <@&${roleId}> will now be assigned automatically to members who boost this server.`);
+  }
   if (group === 'quarantine' && sub === 'role') {
     const roleId = opts.get('role');
     if (!roleId || roleId === guildId) {
@@ -481,10 +557,19 @@ async function handleTest(interaction, sub) {
     return ephemeral('You need the **Manage Server** permission to use this command.');
   }
   const settings = await getSettings(guildId);
-  const isGreet = sub === 'greet';
-  const label = isGreet ? 'greet' : 'leave';
-  const channelId = isGreet ? settings.greet_channel_id : settings.leave_channel_id;
-  const message = isGreet ? settings.greet_message : settings.leave_message;
+  const label = sub;
+  const channelId =
+    sub === 'greet'
+      ? settings.greet_channel_id
+      : sub === 'boost'
+        ? settings.boost_channel_id
+        : settings.leave_channel_id;
+  const message =
+    sub === 'greet'
+      ? settings.greet_message
+      : sub === 'boost'
+        ? settings.boost_message
+        : settings.leave_message;
   if (!channelId) return ephemeral(`No ${label} channel is set. Use \`/set ${label} channel channel:<#channel>\` first.`);
   if (!message) return ephemeral(`No ${label} message is set. Use \`/set ${label} message message:<text>\` first.`);
 

@@ -7,7 +7,7 @@ import { parseMessage } from '../utils/variables.js';
 
 export const data = new SlashCommandBuilder()
   .setName('test')
-  .setDescription('Test the configured welcome/leave messages')
+  .setDescription('Test the configured welcome/leave/boost messages')
   .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
   .setDMPermission(false)
   .addSubcommand((sub) =>
@@ -15,6 +15,9 @@ export const data = new SlashCommandBuilder()
   )
   .addSubcommand((sub) =>
     sub.setName('leave').setDescription('Test the leave message in the leave channel'),
+  )
+  .addSubcommand((sub) =>
+    sub.setName('boost').setDescription('Test the boost announcement in the boost channel'),
   );
 
 export async function execute(interaction) {
@@ -28,11 +31,20 @@ export async function execute(interaction) {
 
   const sub = interaction.options.getSubcommand();
   const settings = getSettings(interaction.guildId);
-  const isGreet = sub === 'greet';
+  const label = sub;
 
-  const channelId = isGreet ? settings.greet_channel_id : settings.leave_channel_id;
-  const message = isGreet ? settings.greet_message : settings.leave_message;
-  const label = isGreet ? 'greet' : 'leave';
+  const channelId =
+    sub === 'greet'
+      ? settings.greet_channel_id
+      : sub === 'boost'
+        ? settings.boost_channel_id
+        : settings.leave_channel_id;
+  const message =
+    sub === 'greet'
+      ? settings.greet_message
+      : sub === 'boost'
+        ? settings.boost_message
+        : settings.leave_message;
 
   if (!channelId) {
     await interaction.reply({

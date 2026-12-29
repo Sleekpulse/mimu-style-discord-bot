@@ -18,7 +18,10 @@ db.exec(`
     greet_message TEXT,
     leave_channel_id TEXT,
     leave_message TEXT,
-    quarantine_role_id TEXT
+    quarantine_role_id TEXT,
+    boost_channel_id TEXT,
+    boost_message TEXT,
+    booster_role_id TEXT
   );
 
   CREATE TABLE IF NOT EXISTS embeds (
@@ -49,6 +52,16 @@ db.exec(`
     ON warnings (guild_id, user_id);
 `);
 
+// Safe migrations for existing databases: add columns created after the
+// original schema, ignoring "duplicate column" errors on re-run.
+for (const column of ['boost_channel_id', 'boost_message', 'booster_role_id']) {
+  try {
+    db.exec(`ALTER TABLE guild_settings ADD COLUMN ${column} TEXT`);
+  } catch (error) {
+    if (!/duplicate column/i.test(error.message)) throw error;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Guild settings
 // ---------------------------------------------------------------------------
@@ -59,6 +72,9 @@ const SETTING_COLUMNS = new Set([
   'leave_channel_id',
   'leave_message',
   'quarantine_role_id',
+  'boost_channel_id',
+  'boost_message',
+  'booster_role_id',
 ]);
 
 export function getSettings(guildId) {
@@ -70,6 +86,9 @@ export function getSettings(guildId) {
       leave_channel_id: null,
       leave_message: null,
       quarantine_role_id: null,
+      boost_channel_id: null,
+      boost_message: null,
+      booster_role_id: null,
     }
   );
 }
@@ -94,6 +113,12 @@ export const setLeaveMessage = (guildId, message) =>
   setSetting(guildId, 'leave_message', message);
 export const setQuarantineRole = (guildId, roleId) =>
   setSetting(guildId, 'quarantine_role_id', roleId);
+export const setBoostChannel = (guildId, channelId) =>
+  setSetting(guildId, 'boost_channel_id', channelId);
+export const setBoostMessage = (guildId, message) =>
+  setSetting(guildId, 'boost_message', message);
+export const setBoosterRole = (guildId, roleId) =>
+  setSetting(guildId, 'booster_role_id', roleId);
 
 // ---------------------------------------------------------------------------
 // Embeds
@@ -218,8 +243,8 @@ export async function syncFromRemote() {
       db.prepare('DELETE FROM warnings').run();
       const insSettings = db.prepare(
         `INSERT INTO guild_settings
-           (guild_id, greet_channel_id, greet_message, leave_channel_id, leave_message, quarantine_role_id)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+           (guild_id, greet_channel_id, greet_message, leave_channel_id, leave_message, quarantine_role_id, boost_channel_id, boost_message, booster_role_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const s of data.settings) {
         insSettings.run(
@@ -229,6 +254,9 @@ export async function syncFromRemote() {
           s.leave_channel_id ?? null,
           s.leave_message ?? null,
           s.quarantine_role_id ?? null,
+          s.boost_channel_id ?? null,
+          s.boost_message ?? null,
+          s.booster_role_id ?? null,
         );
       }
       const insEmbed = db.prepare(
