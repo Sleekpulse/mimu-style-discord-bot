@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client, Collection, Events, GatewayIntentBits } from 'discord.js';
 import { syncFromRemote } from './database.js';
+import { executeVoiceJob } from './utils/voiceManager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -12,6 +13,7 @@ const client = new Client({
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildModeration,
+    GatewayIntentBits.GuildVoiceStates,
   ],
 });
 
@@ -49,10 +51,84 @@ async function loadEvents() {
   }
 }
 
+// Voice job bridge: the Vercel serverless handler cannot hold voice
+// connections, so /vc-* commands there insert rows into Turso `voice_jobs`
+// and this gateway process polls + executes them. When the Interactions
+// Endpoint is unset and commands arrive via the gateway instead, the
+// src/commands/vc-*.js handlers run voiceManager directly (no bridge needed).
+let voicePollTimer = null;
+let voicePolling = false;
+
+async function startVoiceJobPoller(client) {
+  if (voicePollTimer) return;
+
+  const url = process.env.TURSO_DATABASE_URL;
+  const authToken = process.env.TURSO_AUTH_TOKEN;
+  if (!url || !authToken) {
+    console.log('[voice-bridge] Turso env vars not set — voice job polling disabled (local /vc-* commands still work).');
+    return;
+  }
+
+  let turso;
+  try {
+    const { createClient } = await import('@libsql/client');
+    turso = createClient({ url, authToken });
+    await turso.execute(`
+      CREATE TABLE IF NOT EXISTS voice_jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id TEXT NOT NULL,
+        channel_id TEXT,
+        action TEXT NOT NULL,
+        requested_by TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at INTEGER NOT NULL
+      )
+    `);
+  } catch (error) {
+    console.error('[voice-bridge] Failed to initialise Turso client:', error.message);
+    return;
+  }
+
+  const tick = async () => {
+    if (voicePolling) return;
+    voicePolling = true;
+    try {
+      const res = await turso.execute(
+        "SELECT id, guild_id, channel_id, action, requested_by FROM voice_jobs WHERE status = 'pending' ORDER BY id ASC LIMIT 10",
+      );
+      for (const row of res.rows) {
+        const jobId = Number(row.id);
+        let status = 'done';
+        try {
+          await executeVoiceJob(client, row);
+          console.log(`[voice-bridge] Job ${jobId} (${row.action}) done.`);
+        } catch (error) {
+          status = 'failed';
+          console.error(`[voice-bridge] Job ${jobId} (${row.action}) failed:`, error.message);
+        }
+        await turso
+          .execute({ sql: 'UPDATE voice_jobs SET status = ? WHERE id = ?', args: [status, jobId] })
+          .catch((error) => console.error(`[voice-bridge] Failed to update job ${jobId}:`, error.message));
+      }
+    } catch (error) {
+      console.error('[voice-bridge] Poll failed:', error.message);
+    } finally {
+      voicePolling = false;
+    }
+  };
+
+  voicePollTimer = setInterval(() => {
+    void tick();
+  }, 2000);
+  console.log('[voice-bridge] Polling Turso voice_jobs every 2s.');
+  void tick();
+}
+
 client.once(Events.ClientReady, (readyClient) => {
   console.log(`✅ Logged in as ${readyClient.user.tag}`);
   console.log(`   Serving ${readyClient.guilds.cache.size} guild(s)`);
   void syncFromRemote();
+  void startVoiceJobPoller(readyClient);
 });
 
 const token = process.env.DISCORD_TOKEN;

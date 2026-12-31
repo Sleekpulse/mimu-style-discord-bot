@@ -72,6 +72,15 @@ async function ensureSchema() {
       reason TEXT,
       created_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS voice_jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      guild_id TEXT NOT NULL,
+      channel_id TEXT,
+      action TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at INTEGER NOT NULL
+    );
   `);
   // Safe migrations for existing Turso databases (ignore duplicate-column).
   for (const column of ['boost_channel_id', 'boost_message', 'booster_role_id']) {
@@ -1025,7 +1034,7 @@ async function handleTimeout(interaction, opts) {
   }]);
 }
 
-async function botHasChannelPerms(guildId, channel) {
+async function botHasChannelPerms(guildId, channel, requiredBits = [1024n, 2048n, 16384n]) {
   const me = await discordApi('/users/@me').catch(() => null);
   if (!me) return false;
   const [roles, botMember] = await Promise.all([
@@ -1072,10 +1081,7 @@ async function botHasChannelPerms(guildId, channel) {
   perms = (perms & ~denyAll) | allowAll;
   perms = applyOverwrite(perms, overwrites.find((o) => o.type === 1 && o.id === me.id));
 
-  const VIEW = 1024n;
-  const SEND = 2048n;
-  const EMBED = 16384n;
-  return (perms & VIEW) !== 0n && (perms & SEND) !== 0n && (perms & EMBED) !== 0n;
+  return requiredBits.every((bit) => (perms & bit) !== 0n);
 }
 
 async function handleAnnouncement(interaction, opts) {
@@ -1125,6 +1131,67 @@ async function handleAnnouncement(interaction, opts) {
   return ephemeral(`✅ Announcement sent to <#${channelId}>.`);
 }
 
+// Serverless cannot hold voice connections: queue the work for the gateway
+// Daemon, which polls Turso `voice_jobs` and executes it (src/index.js).
+const VOICE_BITS = [1024n, 1048576n, 2097152n]; // ViewChannel, Connect, Speak
+
+async function insertVoiceJob(guildId, channelId, action, requestedBy) {
+  await ensureSchema();
+  await db().execute({
+    sql: 'INSERT INTO voice_jobs (guild_id, channel_id, action, requested_by, status, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    args: [guildId, channelId, action, requestedBy, 'pending', Date.now()],
+  });
+}
+
+async function resolveCallerVoiceChannel(interaction) {
+  const userId = interaction.member?.user?.id;
+  if (!userId) return null;
+  const voiceState = await discordApi(`/guilds/${interaction.guild_id}/voice-states/${userId}`).catch(() => null);
+  const channelId = voiceState?.channel_id;
+  if (!channelId) return null;
+  const channel = await discordApi(`/channels/${channelId}`).catch(() => null);
+  if (!channel || ![2, 13].includes(channel.type)) return null;
+  return channel;
+}
+
+async function handleVcConnect(interaction) {
+  const guildId = interaction.guild_id;
+  const channel = await resolveCallerVoiceChannel(interaction);
+  if (!channel) {
+    return ephemeral('You need to be in a voice channel first.');
+  }
+  if (!(await botHasChannelPerms(guildId, channel, VOICE_BITS))) {
+    return ephemeral(`I need the **Connect** and **Speak** permissions in <#${channel.id}> to join it.`);
+  }
+  await insertVoiceJob(guildId, channel.id, 'connect', interaction.member.user.id);
+  return ephemeral(`✅ Queued connection to <#${channel.id}> for the gateway bot.`);
+}
+
+async function handleVcDisconnect(interaction) {
+  await insertVoiceJob(interaction.guild_id, null, 'disconnect', interaction.member.user.id);
+  return ephemeral('✅ Queued disconnect request for the gateway bot.');
+}
+
+async function handleVcGame(interaction, sub) {
+  const guildId = interaction.guild_id;
+  if (sub === 'start') {
+    const channel = await resolveCallerVoiceChannel(interaction);
+    if (!channel) {
+      return ephemeral('You need to be in a voice channel first.');
+    }
+    if (!(await botHasChannelPerms(guildId, channel, VOICE_BITS))) {
+      return ephemeral(`I need the **Connect** and **Speak** permissions in <#${channel.id}> to start a session there.`);
+    }
+    await insertVoiceJob(guildId, channel.id, 'game_start', interaction.member.user.id);
+    return ephemeral(`🎮 Queued voice game session start in <#${channel.id}> for the gateway bot.`);
+  }
+  if (sub === 'stop') {
+    await insertVoiceJob(guildId, null, 'game_stop', interaction.member.user.id);
+    return ephemeral('⏹️ Queued voice game session stop for the gateway bot.');
+  }
+  return ephemeral('Unknown subcommand.');
+}
+
 async function handleCommand(interaction) {
   const data = interaction.data || {};
   const { group, sub, opts } = flattenOptions(data);
@@ -1150,6 +1217,12 @@ async function handleCommand(interaction) {
       return handleUnban(interaction, opts);
     case 'timeout':
       return handleTimeout(interaction, opts);
+    case 'vc-connect':
+      return handleVcConnect(interaction);
+    case 'vc-disconnect':
+      return handleVcDisconnect(interaction);
+    case 'vc-game':
+      return handleVcGame(interaction, sub);
     default:
       return ephemeral('Unknown command.');
   }
@@ -1241,7 +1314,7 @@ export default async function handler(req, res) {
   // then edit the result in via the interaction followup endpoint.
   const deferSub = flattenOptions(interaction.data || {}).sub;
   const shouldDefer =
-    ['kick', 'ban', 'unban', 'timeout'].includes(interaction.data?.name) ||
+    ['kick', 'ban', 'unban', 'timeout', 'vc-connect', 'vc-disconnect', 'vc-game'].includes(interaction.data?.name) ||
     (interaction.data?.name === 'warn' && (deferSub === 'add' || deferSub === 'clear'));
 
   if (shouldDefer) {

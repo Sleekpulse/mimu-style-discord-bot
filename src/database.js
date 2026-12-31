@@ -50,6 +50,16 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_warnings_guild_user
     ON warnings (guild_id, user_id);
+
+  CREATE TABLE IF NOT EXISTS voice_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT NOT NULL,
+    channel_id TEXT,
+    action TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at INTEGER NOT NULL
+  );
 `);
 
 // Safe migrations for existing databases: add columns created after the
