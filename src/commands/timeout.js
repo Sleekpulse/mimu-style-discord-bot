@@ -4,6 +4,7 @@ import {
   SlashCommandBuilder,
 } from 'discord.js';
 import { botHasPermission, checkCanModerate } from '../utils/moderation.js';
+import { LOG_COLORS, sendLogEmbed, userText } from '../utils/logger.js';
 
 const MAX_TIMEOUT_MS = 28 * 24 * 60 * 60 * 1000; // Discord hard limit (28 days)
 const MIN_TIMEOUT_MS = 60 * 1000; // Discord requires at least 60 seconds
@@ -166,4 +167,17 @@ export async function execute(interaction) {
     .setTimestamp();
 
   await interaction.reply({ embeds: [embed], ephemeral: true });
+
+  void sendLogEmbed(interaction.guild, {
+    title: '⏱️ Member Timed Out',
+    color: LOG_COLORS.orange,
+    fields: [
+      { name: 'Action Type', value: 'Timeout', inline: true },
+      { name: 'Target', value: userText(targetUser), inline: true },
+      { name: 'Moderator', value: userText(interaction.user), inline: true },
+      { name: 'Duration', value: formatDuration(durationMs), inline: true },
+      { name: 'Until', value: `<t:${until}:F>`, inline: true },
+      { name: 'Reason', value: reason },
+    ],
+  });
 }

@@ -48,7 +48,8 @@ async function ensureSchema() {
       quarantine_role_id TEXT,
       boost_channel_id TEXT,
       boost_message TEXT,
-      booster_role_id TEXT
+      booster_role_id TEXT,
+      log_channel_id TEXT
     );
     CREATE TABLE IF NOT EXISTS embeds (
       guild_id TEXT NOT NULL,
@@ -83,7 +84,7 @@ async function ensureSchema() {
     );
   `);
   // Safe migrations for existing Turso databases (ignore duplicate-column).
-  for (const column of ['boost_channel_id', 'boost_message', 'booster_role_id']) {
+  for (const column of ['boost_channel_id', 'boost_message', 'booster_role_id', 'log_channel_id']) {
     try {
       await db().execute(`ALTER TABLE guild_settings ADD COLUMN ${column} TEXT`);
     } catch (err) {
@@ -109,12 +110,13 @@ async function getSettings(guildId) {
         boost_channel_id: null,
         boost_message: null,
         booster_role_id: null,
+        log_channel_id: null,
       };
 }
 
 const SETTING_COLUMNS = new Set([
   'greet_channel_id', 'greet_message', 'leave_channel_id', 'leave_message', 'quarantine_role_id',
-  'boost_channel_id', 'boost_message', 'booster_role_id',
+  'boost_channel_id', 'boost_message', 'booster_role_id', 'log_channel_id',
 ]);
 
 async function setSetting(guildId, column, value) {
@@ -394,6 +396,86 @@ function formatDuration(ms) {
 // Command handlers (mirror src/commands/*)
 // ---------------------------------------------------------------------------
 
+// Embed-only action logger (serverless REST version). Schedules the send
+// via waitUntil so it never delays the interaction response; never throws.
+const LOG_COLORS = {
+  red: 0xed4245,
+  orange: 0xfee75c,
+  green: 0x57f287,
+  blue: 0x5865f2,
+  grey: 0x2b2d31,
+};
+
+function clipLogText(value, max) {
+  const text = String(value ?? '');
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function logUserText(user) {
+  if (!user) return 'Unknown user';
+  if (typeof user === 'string') return `<@${user}> (\`${user}\`)`;
+  const tag = user.username ?? user.global_name ?? 'unknown';
+  return `<@${user.id}> (\`${tag}\` · ${user.id})`;
+}
+
+function truncateLogField(value, max = 1024) {
+  return clipLogText(value, max);
+}
+
+async function sendLogEmbedRest(guildId, { title, color = LOG_COLORS.blue, description, fields = [] }) {
+  const task = (async () => {
+    try {
+      const settings = await getSettings(guildId);
+      const channelId = settings.log_channel_id;
+      if (!channelId) return false;
+
+      const embed = {
+        title: clipLogText(title, 256),
+        color,
+        timestamp: new Date().toISOString(),
+      };
+      if (description) embed.description = clipLogText(description, 4096);
+      if (fields.length > 0) {
+        embed.fields = fields.map((f) => ({
+          name: clipLogText(f.name, 256),
+          value: clipLogText(f.value, 1024) || '-',
+          inline: Boolean(f.inline),
+        }));
+      }
+
+      await discordApi(`/channels/${channelId}/messages`, {
+        method: 'POST',
+        body: { embeds: [embed] },
+      });
+      return true;
+    } catch (error) {
+      console.error('[logger] Failed to send log embed:', error.message);
+      return false;
+    }
+  })();
+
+  try {
+    const { waitUntil } = await import('@vercel/functions');
+    waitUntil(task);
+  } catch {
+    await task;
+  }
+  return true;
+}
+
+function logConfigChangeRest(interaction, guildId, setting, value) {
+  void sendLogEmbedRest(guildId, {
+    title: '⚙️ Config Change',
+    color: LOG_COLORS.blue,
+    fields: [
+      { name: 'Action Type', value: 'Config Change', inline: true },
+      { name: 'Triggered By', value: logUserText(interaction.member?.user), inline: true },
+      { name: 'Setting', value: setting, inline: true },
+      { name: 'New Value', value: truncateLogField(value) },
+    ],
+  });
+}
+
 async function handleEmbed(interaction, group, sub, opts) {
   const guildId = interaction.guild_id;
   if (!hasPerm(interaction.member, PERM.MANAGE_GUILD)) {
@@ -406,6 +488,15 @@ async function handleEmbed(interaction, group, sub, opts) {
     if (!(await createEmbed(guildId, name))) {
       return ephemeral(`An embed named \`${name}\` already exists. Use \`/embed edit\` to change it or \`/embed delete\` to remove it.`);
     }
+    void sendLogEmbedRest(guildId, {
+      title: '📝 Embed Created',
+      color: LOG_COLORS.blue,
+      fields: [
+        { name: 'Action Type', value: 'Embed Create', inline: true },
+        { name: 'Triggered By', value: logUserText(interaction.member?.user), inline: true },
+        { name: 'Embed', value: `\`${name}\``, inline: true },
+      ],
+    });
     return ephemeral(`✅ Created embed \`${name}\`.\nAdd fields with e.g. \`/embed edit title embed:${name} title:Hello {user_name}\`.`);
   }
 
@@ -419,6 +510,15 @@ async function handleEmbed(interaction, group, sub, opts) {
   if (!group && sub === 'delete') {
     const name = String(opts.get('name') || '').trim();
     if (!(await deleteEmbed(guildId, name))) return ephemeral(`No embed named \`${name}\` exists in this server.`);
+    void sendLogEmbedRest(guildId, {
+      title: '📝 Embed Deleted',
+      color: LOG_COLORS.blue,
+      fields: [
+        { name: 'Action Type', value: 'Embed Delete', inline: true },
+        { name: 'Triggered By', value: logUserText(interaction.member?.user), inline: true },
+        { name: 'Embed', value: `\`${name}\``, inline: true },
+      ],
+    });
     return ephemeral(`🗑️ Deleted embed \`${name}\`.`);
   }
 
@@ -461,6 +561,16 @@ async function handleEmbed(interaction, group, sub, opts) {
       return ephemeral('Unknown subcommand.');
     }
     const row = await getEmbed(guildId, name);
+    void sendLogEmbedRest(guildId, {
+      title: '📝 Embed Edited',
+      color: LOG_COLORS.blue,
+      fields: [
+        { name: 'Action Type', value: 'Embed Edit', inline: true },
+        { name: 'Triggered By', value: logUserText(interaction.member?.user), inline: true },
+        { name: 'Embed', value: `\`${name}\``, inline: true },
+        { name: 'Field Modified', value: label },
+      ],
+    });
     return ephemeral(`✅ Updated the **${label}** of embed \`${name}\`. Preview:`, [await previewEmbed(interaction, row)]);
   }
 
@@ -474,18 +584,22 @@ async function handleSet(interaction, group, sub, opts) {
   }
   if (group === 'greet' && sub === 'channel') {
     await setSetting(guildId, 'greet_channel_id', opts.get('channel'));
+    logConfigChangeRest(interaction, guildId, 'greet channel', `<#${opts.get('channel')}>`);
     return ephemeral(`✅ Welcome messages will now be sent in <#${opts.get('channel')}>.`);
   }
   if (group === 'greet' && sub === 'message') {
     await setSetting(guildId, 'greet_message', opts.get('message'));
+    logConfigChangeRest(interaction, guildId, 'greet message', opts.get('message'));
     return ephemeral('✅ Welcome message updated. Test it with `/test greet`.');
   }
   if (group === 'leave' && sub === 'channel') {
     await setSetting(guildId, 'leave_channel_id', opts.get('channel'));
+    logConfigChangeRest(interaction, guildId, 'leave channel', `<#${opts.get('channel')}>`);
     return ephemeral(`✅ Leave messages will now be sent in <#${opts.get('channel')}>.`);
   }
   if (group === 'leave' && sub === 'message') {
     await setSetting(guildId, 'leave_message', opts.get('message'));
+    logConfigChangeRest(interaction, guildId, 'leave message', opts.get('message'));
     return ephemeral('✅ Leave message updated. Test it with `/test leave`.');
   }
   if (group === 'boost' && sub === 'channel') {
@@ -503,10 +617,12 @@ async function handleSet(interaction, group, sub, opts) {
       return ephemeral(`I need the **View Channel**, **Send Messages**, and **Embed Links** permissions in <#${channelId}> to send boost announcements there. The boost channel was not changed.`);
     }
     await setSetting(guildId, 'boost_channel_id', channelId);
+    logConfigChangeRest(interaction, guildId, 'boost channel', `<#${channelId}>`);
     return ephemeral(`✅ Boost announcements will now be sent in <#${channelId}>.`);
   }
   if (group === 'boost' && sub === 'message') {
     await setSetting(guildId, 'boost_message', opts.get('message'));
+    logConfigChangeRest(interaction, guildId, 'boost message', opts.get('message'));
     return ephemeral('✅ Boost announcement message updated. Test it with `/test boost`.');
   }
   if (group === 'booster' && sub === 'role') {
@@ -547,6 +663,7 @@ async function handleSet(interaction, group, sub, opts) {
       return ephemeral(`<@&${roleId}> is above (or equal to) my highest role, so I cannot assign it. Move my role above it in Server Settings → Roles. The booster role was not changed.`);
     }
     await setSetting(guildId, 'booster_role_id', roleId);
+    logConfigChangeRest(interaction, guildId, 'booster role', `<@&${roleId}>`);
     return ephemeral(`✅ <@&${roleId}> will now be assigned automatically to members who boost this server.`);
   }
   if (group === 'quarantine' && sub === 'role') {
@@ -555,7 +672,27 @@ async function handleSet(interaction, group, sub, opts) {
       return ephemeral('Please choose a real role (not @everyone) as the quarantine role.');
     }
     await setSetting(guildId, 'quarantine_role_id', roleId);
+    logConfigChangeRest(interaction, guildId, 'quarantine role', `<@&${roleId}>`);
     return ephemeral(`✅ <@&${roleId}> will now be assigned automatically to members who reach **3 warnings**.\nMake sure my role is above it in Role settings and that I have the **Manage Roles** permission.`);
+  }
+  if (group === 'log' && sub === 'channel') {
+    const channelId = opts.get('channel');
+    let channel = null;
+    try {
+      channel = await discordApi(`/channels/${channelId}`);
+    } catch {
+      channel = null;
+    }
+    if (!channel || ![0, 5].includes(channel.type)) {
+      return ephemeral(`The selected channel <#${channelId}> could not be found or is not a text/announcement channel.`);
+    }
+    if (!(await botHasChannelPerms(guildId, channel))) {
+      return ephemeral(`I need the **View Channel**, **Send Messages**, and **Embed Links** permissions in <#${channelId}> to send action logs there. The log channel was not changed.`);
+    }
+    await setSetting(guildId, 'log_channel_id', channelId);
+    // Confirmation embed in the newly configured log channel.
+    logConfigChangeRest(interaction, guildId, 'log channel', `<#${channelId}>`);
+    return ephemeral(`✅ Bot action logs will now be sent in <#${channelId}>.`);
   }
   return ephemeral('Unknown subcommand.');
 }
@@ -595,15 +732,27 @@ async function handleTest(interaction, sub) {
   } catch {
     return ephemeral(`I could not send a message in <#${channelId}>. Make sure I have the **View Channel** and **Send Messages** permissions there.`);
   }
+  void sendLogEmbedRest(guildId, {
+    title: '🧪 Test Message',
+    color: LOG_COLORS.blue,
+    fields: [
+      { name: 'Action Type', value: 'Test', inline: true },
+      { name: 'Triggered By', value: logUserText(interaction.member?.user), inline: true },
+      { name: 'Test Type', value: label, inline: true },
+      { name: 'Target Channel', value: `<#${channelId}>` },
+    ],
+  });
   return ephemeral(`✅ Sent a test ${label} message to <#${channelId}>.`);
 }
 
 async function removeOtherRolesRest(ctx, guildId, targetId, quarantineRoleId) {
   let removed = 0;
   let failed = 0;
-  const targets = (ctx.roles || []).filter(
-    (r) => r.id !== guildId && r.id !== quarantineRoleId && !r.managed && (ctx.targetMember?.roles || []).includes(r.id),
+  const candidates = (ctx.roles || []).filter(
+    (r) => r.id !== guildId && r.id !== quarantineRoleId && (ctx.targetMember?.roles || []).includes(r.id),
   );
+  const targets = candidates.filter((r) => !r.managed);
+  const skipped = candidates.length - targets.length;
   for (const role of targets) {
     try {
       await discordApi(`/guilds/${guildId}/members/${targetId}/roles/${role.id}`, {
@@ -615,7 +764,7 @@ async function removeOtherRolesRest(ctx, guildId, targetId, quarantineRoleId) {
       failed++;
     }
   }
-  return { removed, failed };
+  return { removed, failed, skipped };
 }
 
 async function sendWarnDmRest(targetId, guildName, { reason, total, quarantinedRoleName, rolesRemoved = 0 }) {
@@ -716,6 +865,7 @@ async function handleWarn(interaction, sub, opts) {
     // fetchModerationContext are intentionally ignored here — a quarantined
     // member's highest role is usually the quarantine role itself, which can
     // sit above the calling moderator.
+    let quarantineRemoved = false;
     const settings = await getSettings(guildId);
     const quarantineRoleId = settings.quarantine_role_id;
     if (quarantineRoleId) {
@@ -754,6 +904,7 @@ async function handleWarn(interaction, sub, opts) {
               method: 'DELETE',
               headers: { 'X-Audit-Log-Reason': 'Warnings cleared: quarantine lifted' },
             });
+            quarantineRemoved = true;
             embed.fields = [{
               name: 'Quarantine Role',
               value: `🔓 Removed the quarantine role <@&${quarantineRoleId}> from <@${targetId}>.`,
@@ -768,6 +919,24 @@ async function handleWarn(interaction, sub, opts) {
       }
     }
 
+    void sendLogEmbedRest(guildId, {
+      title: '✅ Warnings Cleared',
+      color: LOG_COLORS.orange,
+      fields: [
+        { name: 'Action Type', value: 'Warn Clear', inline: true },
+        { name: 'Target', value: logUserText({ id: targetId, username: targetName }), inline: true },
+        { name: 'Moderator', value: logUserText(interaction.member?.user), inline: true },
+        { name: 'Warnings Cleared', value: String(deleted), inline: true },
+        {
+          name: 'Quarantine Role',
+          value: quarantineRemoved
+            ? `Removed <@&${quarantineRoleId}>`
+            : quarantineRoleId
+              ? 'Not removed'
+              : 'No quarantine role configured',
+        },
+      ],
+    });
     return ephemeral(undefined, [embed]);
   }
 
@@ -793,6 +962,8 @@ async function handleWarn(interaction, sub, opts) {
 
     let quarantinedRoleName = null;
     let rolesRemoved = 0;
+    let rolesFailed = 0;
+    let rolesSkipped = 0;
     if (total >= 3) {
       const settings = await getSettings(guildId);
       const roleId = settings.quarantine_role_id;
@@ -815,8 +986,10 @@ async function handleWarn(interaction, sub, opts) {
           });
         } else if ((ctx.targetMember.roles || []).includes(roleId)) {
           quarantinedRoleName = role.name;
-          const { removed, failed } = await removeOtherRolesRest(ctx, guildId, targetId, roleId);
+          const { removed, failed, skipped } = await removeOtherRolesRest(ctx, guildId, targetId, roleId);
           rolesRemoved = removed;
+          rolesFailed = failed;
+          rolesSkipped = skipped;
           embed.fields.push({
             name: 'Auto-Quarantine',
             value: `<@${targetId}> already has the quarantine role <@&${roleId}>.${removed > 0 ? ` Removed ${removed} other role(s).` : ''}${failed > 0 ? ` ${failed} role(s) could not be removed.` : ''}`,
@@ -838,8 +1011,10 @@ async function handleWarn(interaction, sub, opts) {
               headers: { 'X-Audit-Log-Reason': 'Auto-quarantine: reached 3 warnings' },
             });
             quarantinedRoleName = role.name;
-            const { removed, failed } = await removeOtherRolesRest(ctx, guildId, targetId, roleId);
+            const { removed, failed, skipped } = await removeOtherRolesRest(ctx, guildId, targetId, roleId);
             rolesRemoved = removed;
+            rolesFailed = failed;
+            rolesSkipped = skipped;
             embed.fields.push({
               name: 'Auto-Quarantine',
               value: `🚨 <@${targetId}> has been quarantined with <@&${roleId}> for reaching 3 warnings.${removed > 0 ? ` Removed ${removed} other role(s).` : ''}${failed > 0 ? ` ${failed} role(s) could not be removed.` : ''}`,
@@ -866,6 +1041,31 @@ async function handleWarn(interaction, sub, opts) {
         ? `📩 DM sent to the user with the reason and warning count${quarantinedRoleName ? ', including the quarantine notice' : ''}.`
         : '📩 DM could not be delivered — the user likely has DMs closed or blocked the bot. Please inform them in the server.',
     });
+    void sendLogEmbedRest(guildId, {
+      title: '⚠️ Member Warned',
+      color: LOG_COLORS.orange,
+      fields: [
+        { name: 'Action Type', value: 'Warn', inline: true },
+        { name: 'Target', value: logUserText({ id: targetId, username: targetName }), inline: true },
+        { name: 'Moderator', value: logUserText(interaction.member?.user), inline: true },
+        { name: 'Reason', value: reason },
+        { name: 'Warnings', value: String(total), inline: true },
+        { name: 'DM Notification', value: dmSent ? 'Sent' : 'Could not be delivered', inline: true },
+      ],
+    });
+    if (quarantinedRoleName) {
+      void sendLogEmbedRest(guildId, {
+        title: '🚨 Auto-Quarantine',
+        color: LOG_COLORS.red,
+        fields: [
+          { name: 'Action Type', value: 'Auto-Quarantine', inline: true },
+          { name: 'Target', value: logUserText({ id: targetId, username: targetName }), inline: true },
+          { name: 'Triggered By', value: logUserText(interaction.member?.user), inline: true },
+          { name: 'Quarantine Role', value: `**${quarantinedRoleName}**` },
+          { name: 'Other Roles', value: `Removed: ${rolesRemoved} · Failed: ${rolesFailed} · Skipped (managed): ${rolesSkipped}` },
+        ],
+      });
+    }
     return ephemeral(undefined, [embed]);
   }
 
@@ -896,6 +1096,17 @@ async function handleKick(interaction, opts) {
     return ephemeral('I could not kick that member. Check my role hierarchy and **Kick Members** permission.');
   }
   const targetName = interaction.data.resolved?.users?.[targetId]?.username || targetId;
+  void sendLogEmbedRest(guildId, {
+    title: '👢 Member Kicked',
+    color: LOG_COLORS.red,
+    fields: [
+      { name: 'Action Type', value: 'Kick', inline: true },
+      { name: 'Target', value: logUserText({ id: targetId, username: targetName }), inline: true },
+      { name: 'Moderator', value: logUserText(interaction.member?.user), inline: true },
+      { name: 'Reason', value: reason },
+      { name: 'DM Notification', value: dmSent ? 'Sent' : 'Could not be delivered' },
+    ],
+  });
   return ephemeral(undefined, [{
     title: '👢 Member Kicked',
     color: 0xed4245,
@@ -941,6 +1152,18 @@ async function handleBan(interaction, opts) {
     return ephemeral('I could not ban that user. Check my role hierarchy and **Ban Members** permission.');
   }
   const targetName = interaction.data.resolved?.users?.[targetId]?.username || targetId;
+  void sendLogEmbedRest(guildId, {
+    title: '🔨 Member Banned',
+    color: LOG_COLORS.red,
+    fields: [
+      { name: 'Action Type', value: 'Ban', inline: true },
+      { name: 'Target', value: logUserText({ id: targetId, username: targetName }), inline: true },
+      { name: 'Moderator', value: logUserText(interaction.member?.user), inline: true },
+      { name: 'Reason', value: reason },
+      { name: 'Messages Deleted', value: `${deleteDays} day(s)`, inline: true },
+      { name: 'DM Notification', value: dmSent ? 'Sent' : 'Could not be delivered', inline: true },
+    ],
+  });
   return ephemeral(undefined, [{
     title: '🔨 Member Banned',
     color: 0xed4245,
@@ -981,6 +1204,17 @@ async function handleUnban(interaction, opts) {
   }
 
   const targetName = interaction.data.resolved?.users?.[targetId]?.username || targetId;
+  void sendLogEmbedRest(guildId, {
+    title: '🔓 Member Unbanned',
+    color: LOG_COLORS.green,
+    fields: [
+      { name: 'Action Type', value: 'Unban', inline: true },
+      { name: 'Target', value: logUserText({ id: targetId, username: targetName }), inline: true },
+      { name: 'Moderator', value: logUserText(interaction.member?.user), inline: true },
+      { name: 'Reason', value: reason },
+      { name: 'DM Notification', value: 'Not sent' },
+    ],
+  });
   return ephemeral(undefined, [{
     title: '🔓 Member Unbanned',
     color: 0x57f287,
@@ -1021,6 +1255,18 @@ async function handleTimeout(interaction, opts) {
 
   const targetName = interaction.data.resolved?.users?.[targetId]?.username || targetId;
   const until = Math.floor((Date.now() + durationMs) / 1000);
+  void sendLogEmbedRest(guildId, {
+    title: '⏱️ Member Timed Out',
+    color: LOG_COLORS.orange,
+    fields: [
+      { name: 'Action Type', value: 'Timeout', inline: true },
+      { name: 'Target', value: logUserText({ id: targetId, username: targetName }), inline: true },
+      { name: 'Moderator', value: logUserText(interaction.member?.user), inline: true },
+      { name: 'Duration', value: formatDuration(durationMs), inline: true },
+      { name: 'Until', value: `<t:${until}:F>`, inline: true },
+      { name: 'Reason', value: reason },
+    ],
+  });
   return ephemeral(undefined, [{
     title: '⏱️ Member Timed Out',
     color: 0xfee75c,
@@ -1128,6 +1374,19 @@ async function handleAnnouncement(interaction, opts) {
     return ephemeral(`I could not send the announcement in <#${channelId}>. Make sure I have the **View Channel**, **Send Messages**, and **Embed Links** permissions there.`);
   }
 
+  const summaryParts = [];
+  if (payload.content) summaryParts.push(payload.content);
+  if (payload.embeds?.length) summaryParts.push(`[${payload.embeds.length} embed(s) attached]`);
+  void sendLogEmbedRest(guildId, {
+    title: '📢 Announcement',
+    color: LOG_COLORS.blue,
+    fields: [
+      { name: 'Action Type', value: 'Announcement', inline: true },
+      { name: 'Triggered By', value: logUserText(interaction.member?.user), inline: true },
+      { name: 'Target Channel', value: `<#${channelId}>`, inline: true },
+      { name: 'Message', value: truncateLogField(summaryParts.join(' ') || '(embed only)') },
+    ],
+  });
   return ephemeral(`✅ Announcement sent to <#${channelId}>.`);
 }
 
@@ -1312,10 +1571,11 @@ export default async function handler(req, res) {
   // exceed Discord's 3-second initial-response window on a cold start, which
   // surfaces as "The application did not respond". Defer ephemerally first,
   // then edit the result in via the interaction followup endpoint.
-  const deferSub = flattenOptions(interaction.data || {}).sub;
+  const { group: deferGroup, sub: deferSub } = flattenOptions(interaction.data || {});
   const shouldDefer =
     ['kick', 'ban', 'unban', 'timeout', 'vc-connect', 'vc-disconnect', 'vc-game'].includes(interaction.data?.name) ||
-    (interaction.data?.name === 'warn' && (deferSub === 'add' || deferSub === 'clear'));
+    (interaction.data?.name === 'warn' && (deferSub === 'add' || deferSub === 'clear')) ||
+    (interaction.data?.name === 'set' && deferGroup === 'log');
 
   if (shouldDefer) {
     res.status(200).json({ type: 5, data: { flags: 64 } });

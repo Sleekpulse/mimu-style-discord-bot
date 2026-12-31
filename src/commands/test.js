@@ -4,6 +4,7 @@ import {
 } from 'discord.js';
 import { getEmbed, getSettings } from '../database.js';
 import { parseMessage } from '../utils/variables.js';
+import { LOG_COLORS, sendLogEmbed, userText } from '../utils/logger.js';
 
 export const data = new SlashCommandBuilder()
   .setName('test')
@@ -100,5 +101,16 @@ export async function execute(interaction) {
   await interaction.reply({
     content: `✅ Sent a test ${label} message to ${channel}.`,
     ephemeral: true,
+  });
+
+  void sendLogEmbed(interaction.guild, {
+    title: '🧪 Test Message',
+    color: LOG_COLORS.blue,
+    fields: [
+      { name: 'Action Type', value: 'Test', inline: true },
+      { name: 'Triggered By', value: userText(interaction.user), inline: true },
+      { name: 'Test Type', value: label, inline: true },
+      { name: 'Target Channel', value: `<#${channel.id}>` },
+    ],
   });
 }

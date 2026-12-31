@@ -11,8 +11,10 @@ import {
   setGreetMessage,
   setLeaveChannel,
   setLeaveMessage,
+  setLogChannel,
   setQuarantineRole,
 } from '../database.js';
+import { LOG_COLORS, sendLogEmbed, truncateField, userText } from '../utils/logger.js';
 
 const TEXT_CHANNEL_TYPES = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
 
@@ -38,7 +40,7 @@ function messageOption(builder, description) {
 
 export const data = new SlashCommandBuilder()
   .setName('set')
-  .setDescription('Configure welcome, leave, boost and quarantine settings')
+  .setDescription('Configure welcome, leave, boost, quarantine and log settings')
   .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
   .setDMPermission(false)
   .addSubcommandGroup((group) =>
@@ -123,7 +125,31 @@ export const data = new SlashCommandBuilder()
               .setRequired(true),
           ),
       ),
+  )
+  .addSubcommandGroup((group) =>
+    group
+      .setName('log')
+      .setDescription('Configure the bot action log channel')
+      .addSubcommand((sub) =>
+        channelOption(
+          sub.setName('channel').setDescription('Channel for bot action logs'),
+          'Channel to send bot action log embeds in',
+        ),
+      ),
   );
+
+function logConfigChange(interaction, setting, value) {
+  void sendLogEmbed(interaction.guild, {
+    title: '⚙️ Config Change',
+    color: LOG_COLORS.blue,
+    fields: [
+      { name: 'Action Type', value: 'Config Change', inline: true },
+      { name: 'Triggered By', value: userText(interaction.user), inline: true },
+      { name: 'Setting', value: setting, inline: true },
+      { name: 'New Value', value: truncateField(value) },
+    ],
+  });
+}
 
 export async function execute(interaction) {
   if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
@@ -145,6 +171,7 @@ export async function execute(interaction) {
       content: `✅ Welcome messages will now be sent in ${channel}.`,
       ephemeral: true,
     });
+    logConfigChange(interaction, 'greet channel', `<#${channel.id}>`);
     return;
   }
 
@@ -155,6 +182,7 @@ export async function execute(interaction) {
       content: '✅ Welcome message updated. Test it with `/test greet`.',
       ephemeral: true,
     });
+    logConfigChange(interaction, 'greet message', message);
     return;
   }
 
@@ -165,6 +193,7 @@ export async function execute(interaction) {
       content: `✅ Leave messages will now be sent in ${channel}.`,
       ephemeral: true,
     });
+    logConfigChange(interaction, 'leave channel', `<#${channel.id}>`);
     return;
   }
 
@@ -175,6 +204,7 @@ export async function execute(interaction) {
       content: '✅ Leave message updated. Test it with `/test leave`.',
       ephemeral: true,
     });
+    logConfigChange(interaction, 'leave message', message);
     return;
   }
 
@@ -201,6 +231,7 @@ export async function execute(interaction) {
       content: `✅ Boost announcements will now be sent in ${channel}.`,
       ephemeral: true,
     });
+    logConfigChange(interaction, 'boost channel', `<#${channel.id}>`);
     return;
   }
 
@@ -211,6 +242,7 @@ export async function execute(interaction) {
       content: '✅ Boost announcement message updated. Test it with `/test boost`.',
       ephemeral: true,
     });
+    logConfigChange(interaction, 'boost message', message);
     return;
   }
 
@@ -251,6 +283,7 @@ export async function execute(interaction) {
       content: `✅ ${role} will now be assigned automatically to members who boost this server.`,
       ephemeral: true,
     });
+    logConfigChange(interaction, 'booster role', `<@&${role.id}>`);
     return;
   }
 
@@ -270,6 +303,35 @@ export async function execute(interaction) {
         '\nMake sure my role is above it in Role settings and that I have the **Manage Roles** permission.',
       ephemeral: true,
     });
+    logConfigChange(interaction, 'quarantine role', `<@&${role.id}>`);
+    return;
+  }
+
+  if (group === 'log' && sub === 'channel') {
+    const channel = interaction.options.getChannel('channel');
+    const me = interaction.guild.members.me
+      ?? (await interaction.guild.members.fetch(interaction.client.user.id).catch(() => null));
+    const botPerms = me ? channel.permissionsFor(me) : null;
+    if (
+      !botPerms?.has([
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.EmbedLinks,
+      ])
+    ) {
+      await interaction.reply({
+        content: `I need the **View Channel**, **Send Messages**, and **Embed Links** permissions in ${channel} to send action logs there. The log channel was not changed.`,
+        ephemeral: true,
+      });
+      return;
+    }
+    setLogChannel(guildId, channel.id);
+    await interaction.reply({
+      content: `✅ Bot action logs will now be sent in ${channel}.`,
+      ephemeral: true,
+    });
+    // Confirmation embed in the newly configured log channel.
+    logConfigChange(interaction, 'log channel', `<#${channel.id}>`);
     return;
   }
 

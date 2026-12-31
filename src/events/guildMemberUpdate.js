@@ -1,6 +1,7 @@
 import { Events, PermissionFlagsBits } from 'discord.js';
 import { getEmbed, getSettings, syncFromRemote } from '../database.js';
 import { parseMessage } from '../utils/variables.js';
+import { LOG_COLORS, sendLogEmbed, userText } from '../utils/logger.js';
 
 export const name = Events.GuildMemberUpdate;
 export const once = false;
@@ -25,36 +26,48 @@ async function loadContext(member) {
 }
 
 async function applyBoosterRole(member, { guild, settings, me, user }) {
-  if (!settings.booster_role_id) return;
+  if (!settings.booster_role_id) return 'No booster role configured';
 
   const role = await fetchRole(guild, settings.booster_role_id);
   if (!role) {
     console.log(`[boost] Booster role ${settings.booster_role_id} no longer exists in ${guild.id} — skipping auto-role.`);
-  } else if (member.roles.cache.has(role.id)) {
+    return 'Skipped — role no longer exists';
+  }
+  if (member.roles.cache.has(role.id)) {
     console.log(`[boost] ${user.username} already has the booster role — skipping.`);
-  } else if (role.managed) {
+    return `Already has ${role}`;
+  }
+  if (role.managed) {
     console.log(`[boost] Booster role ${role.name} is managed and cannot be assigned — skipping.`);
-  } else if (!me?.permissions.has(PermissionFlagsBits.ManageRoles)) {
+    return 'Skipped — managed role';
+  }
+  if (!me?.permissions.has(PermissionFlagsBits.ManageRoles)) {
     console.log(`[boost] Bot lacks Manage Roles in ${guild.id} — cannot assign booster role.`);
-  } else if (me && role.position >= me.roles.highest.position) {
+    return 'Skipped — bot lacks Manage Roles';
+  }
+  if (me && role.position >= me.roles.highest.position) {
     console.log(`[boost] Booster role ${role.name} is at/above the bot's highest role in ${guild.id} — cannot assign.`);
-  } else {
-    try {
-      await member.roles.add(role, 'Server boost detected');
-      console.log(`[boost] Assigned booster role ${role.name} to ${user.username} in ${guild.id}.`);
-    } catch (error) {
-      console.error('[boost] Failed to assign booster role:', error.message);
-    }
+    return 'Skipped — role above bot';
+  }
+  try {
+    await member.roles.add(role, 'Server boost detected');
+    console.log(`[boost] Assigned booster role ${role.name} to ${user.username} in ${guild.id}.`);
+    return `Assigned ${role}`;
+  } catch (error) {
+    console.error('[boost] Failed to assign booster role:', error.message);
+    return `Failed — ${error.message}`;
   }
 }
 
 async function sendBoostAnnouncement(member, { guild, settings, me, user }) {
-  if (!settings.boost_channel_id || !settings.boost_message) return;
+  if (!settings.boost_channel_id || !settings.boost_message) {
+    return 'Skipped — no boost announcement configured';
+  }
 
   const channel = await guild.channels.fetch(settings.boost_channel_id).catch(() => null);
   if (!channel || !channel.isTextBased()) {
     console.log(`[boost] Boost channel ${settings.boost_channel_id} not found/not text in ${guild.id} — skipping announcement.`);
-    return;
+    return 'Skipped — boost channel not found';
   }
 
   const canSend =
@@ -63,7 +76,7 @@ async function sendBoostAnnouncement(member, { guild, settings, me, user }) {
     me?.permissions.has(PermissionFlagsBits.EmbedLinks);
   if (!canSend) {
     console.log(`[boost] Bot lacks View/Send/EmbedLinks permission in boost channel — skipping announcement.`);
-    return;
+    return 'Skipped — bot lacks channel permissions';
   }
 
   const payload = parseMessage(
@@ -73,38 +86,50 @@ async function sendBoostAnnouncement(member, { guild, settings, me, user }) {
   );
   if (!payload.content && payload.embeds.length === 0) {
     console.log(`[boost] Boost message empty after parsing — skipping announcement.`);
-    return;
+    return 'Skipped — message empty after parsing';
   }
 
   try {
     await channel.send(payload);
     console.log(`[boost] Boost announcement sent in #${channel.name} (${guild.id}).`);
+    return `Sent to <#${channel.id}>`;
   } catch (error) {
     console.error('[boost] Failed to send boost announcement:', error.message);
+    return `Failed — ${error.message}`;
   }
 }
 
 async function removeBoosterRole(member, { guild, settings, me, user }) {
-  if (!settings.booster_role_id) return;
+  if (!settings.booster_role_id) return 'No booster role configured';
 
   const role = await fetchRole(guild, settings.booster_role_id);
   if (!role) {
     console.log(`[boost] Booster role ${settings.booster_role_id} no longer exists in ${guild.id} — nothing to remove.`);
-  } else if (!member.roles.cache.has(role.id)) {
+    return 'Skipped — role no longer exists';
+  }
+  if (!member.roles.cache.has(role.id)) {
     console.log(`[boost] ${user.username} no longer has the booster role — nothing to remove.`);
-  } else if (role.managed) {
+    return 'Skipped — member does not have the role';
+  }
+  if (role.managed) {
     console.log(`[boost] Booster role ${role.name} is managed and cannot be removed by the bot — skipping removal.`);
-  } else if (!me?.permissions.has(PermissionFlagsBits.ManageRoles)) {
+    return 'Skipped — managed role';
+  }
+  if (!me?.permissions.has(PermissionFlagsBits.ManageRoles)) {
     console.log(`[boost] Bot lacks Manage Roles in ${guild.id} — cannot remove booster role.`);
-  } else if (me && role.position >= me.roles.highest.position) {
+    return 'Skipped — bot lacks Manage Roles';
+  }
+  if (me && role.position >= me.roles.highest.position) {
     console.log(`[boost] Booster role ${role.name} is at/above the bot's highest role in ${guild.id} — cannot remove.`);
-  } else {
-    try {
-      await member.roles.remove(role, 'Server boost ended');
-      console.log(`[boost] Removed booster role ${role.name} from ${user.username} in ${guild.id}.`);
-    } catch (error) {
-      console.error('[boost] Failed to remove booster role:', error.message);
-    }
+    return 'Skipped — role above bot';
+  }
+  try {
+    await member.roles.remove(role, 'Server boost ended');
+    console.log(`[boost] Removed booster role ${role.name} from ${user.username} in ${guild.id}.`);
+    return `Removed ${role}`;
+  } catch (error) {
+    console.error('[boost] Failed to remove booster role:', error.message);
+    return `Failed — ${error.message}`;
   }
 }
 
@@ -115,8 +140,21 @@ async function removeBoosterRole(member, { guild, settings, me, user }) {
  */
 export async function handleBoostGained(newMember, { announce = true } = {}) {
   const ctx = await loadContext(newMember);
-  await applyBoosterRole(newMember, ctx);
-  if (announce) await sendBoostAnnouncement(newMember, ctx);
+  const roleOutcome = await applyBoosterRole(newMember, ctx);
+  const announceOutcome = announce
+    ? await sendBoostAnnouncement(newMember, ctx)
+    : 'Skipped — boost predates bot noticing';
+
+  void sendLogEmbed(ctx.guild, {
+    title: '🚀 Server Boost Gained',
+    color: LOG_COLORS.green,
+    fields: [
+      { name: 'Action Type', value: 'Boost Gained', inline: true },
+      { name: 'Member', value: userText(ctx.user), inline: true },
+      { name: 'Booster Role', value: roleOutcome },
+      { name: 'Boost Announcement', value: announceOutcome },
+    ],
+  });
 }
 
 export async function execute(oldMember, newMember) {
@@ -137,7 +175,16 @@ export async function execute(oldMember, newMember) {
     }
 
     const ctx = await loadContext(newMember);
-    await removeBoosterRole(newMember, ctx);
+    const removeOutcome = await removeBoosterRole(newMember, ctx);
+    void sendLogEmbed(ctx.guild, {
+      title: 'Server Boost Lost',
+      color: LOG_COLORS.grey,
+      fields: [
+        { name: 'Action Type', value: 'Boost Lost', inline: true },
+        { name: 'Member', value: userText(ctx.user), inline: true },
+        { name: 'Booster Role', value: removeOutcome },
+      ],
+    });
   } catch (error) {
     console.error('[guildMemberUpdate]', error);
   }

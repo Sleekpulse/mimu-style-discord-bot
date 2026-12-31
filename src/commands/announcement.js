@@ -5,6 +5,7 @@ import {
 } from 'discord.js';
 import { getEmbed } from '../database.js';
 import { parseMessage } from '../utils/variables.js';
+import { LOG_COLORS, sendLogEmbed, truncateField, userText } from '../utils/logger.js';
 
 export const data = new SlashCommandBuilder()
   .setName('announcement')
@@ -90,5 +91,19 @@ export async function execute(interaction) {
   await interaction.reply({
     content: `✅ Announcement sent to <#${channel.id}>.`,
     ephemeral: true,
+  });
+
+  const summaryParts = [];
+  if (payload.content) summaryParts.push(payload.content);
+  if (payload.embeds.length > 0) summaryParts.push(`[${payload.embeds.length} embed(s) attached]`);
+  void sendLogEmbed(interaction.guild, {
+    title: '📢 Announcement',
+    color: LOG_COLORS.blue,
+    fields: [
+      { name: 'Action Type', value: 'Announcement', inline: true },
+      { name: 'Triggered By', value: userText(interaction.user), inline: true },
+      { name: 'Target Channel', value: `<#${channel.id}>`, inline: true },
+      { name: 'Message', value: truncateField(summaryParts.join(' ') || '(embed only)') },
+    ],
   });
 }

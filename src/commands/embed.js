@@ -11,6 +11,7 @@ import {
   updateEmbedField,
 } from '../database.js';
 import { parseEmbed } from '../utils/variables.js';
+import { LOG_COLORS, sendLogEmbed, userText } from '../utils/logger.js';
 
 const nameOption = (builder) =>
   builder
@@ -165,6 +166,16 @@ async function replyEditSuccess(interaction, guildId, name, label) {
     embeds,
     ephemeral: true,
   });
+  void sendLogEmbed(interaction.guild, {
+    title: '📝 Embed Edited',
+    color: LOG_COLORS.blue,
+    fields: [
+      { name: 'Action Type', value: 'Embed Edit', inline: true },
+      { name: 'Triggered By', value: userText(interaction.user), inline: true },
+      { name: 'Embed', value: `\`${name}\``, inline: true },
+      { name: 'Field Modified', value: label },
+    ],
+  });
 }
 
 export async function execute(interaction) {
@@ -202,6 +213,15 @@ export async function execute(interaction) {
         ' title:Hello {user_name}`.',
       ephemeral: true,
     });
+    void sendLogEmbed(interaction.guild, {
+      title: '📝 Embed Created',
+      color: LOG_COLORS.blue,
+      fields: [
+        { name: 'Action Type', value: 'Embed Create', inline: true },
+        { name: 'Triggered By', value: userText(interaction.user), inline: true },
+        { name: 'Embed', value: `\`${name}\``, inline: true },
+      ],
+    });
     return;
   }
 
@@ -226,6 +246,15 @@ export async function execute(interaction) {
       return;
     }
     await interaction.reply({ content: `🗑️ Deleted embed \`${name}\`.`, ephemeral: true });
+    void sendLogEmbed(interaction.guild, {
+      title: '📝 Embed Deleted',
+      color: LOG_COLORS.blue,
+      fields: [
+        { name: 'Action Type', value: 'Embed Delete', inline: true },
+        { name: 'Triggered By', value: userText(interaction.user), inline: true },
+        { name: 'Embed', value: `\`${name}\``, inline: true },
+      ],
+    });
     return;
   }
 
