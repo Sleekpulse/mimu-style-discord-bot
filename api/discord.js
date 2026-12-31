@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { createClient } from '@libsql/client';
 import { parseEmbed, parseMessage } from '../src/utils/variables.js';
-import { parseDuration } from '../src/commands/timeout.js';
+import { parseDuration } from '../src/utils/duration.js';
 
 // Serverless slash-command handler for Vercel (Discord Interactions Endpoint).
 // The gateway bot in src/index.js remains the process that delivers

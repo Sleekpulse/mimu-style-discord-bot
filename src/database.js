@@ -1,11 +1,19 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const dataDir = path.join(__dirname, '..', 'data');
-fs.mkdirSync(dataDir, { recursive: true });
+let dataDir = path.join(__dirname, '..', 'data');
+try {
+  fs.mkdirSync(dataDir, { recursive: true });
+} catch {
+  // Read-only filesystem (e.g. accidentally imported in a serverless
+  // bundle): fall back to the OS temp dir instead of crashing at import.
+  dataDir = path.join(os.tmpdir(), 'hthrought-bot-data');
+  fs.mkdirSync(dataDir, { recursive: true });
+}
 
 const db = new Database(path.join(dataDir, 'bot.db'));
 db.pragma('journal_mode = WAL');
