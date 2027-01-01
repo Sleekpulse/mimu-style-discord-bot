@@ -11,6 +11,28 @@ export async function execute(member) {
     await syncFromRemote();
     const guild = member.guild;
     const settings = getSettings(guild.id);
+
+    // DM welcome (independent of the public greet config; failures here
+    // must never interrupt the public welcome below).
+    if (settings.dm_greet_message) {
+      try {
+        const user = member.user ?? { id: member.id, username: 'Unknown', globalName: null };
+        const dmPayload = parseMessage(
+          settings.dm_greet_message,
+          { user, guild },
+          (embedName) => getEmbed(guild.id, embedName),
+        );
+        if (!dmPayload.content && dmPayload.embeds.length === 0) {
+          console.log(`[guildMemberAdd] DM greet message empty after parsing for guild ${guild.id} — skipping DM.`);
+        } else {
+          await member.send(dmPayload);
+          console.log(`[guildMemberAdd] DM welcome sent to ${user.username ?? user.id} in guild ${guild.id}.`);
+        }
+      } catch (error) {
+        console.warn(`[guildMemberAdd] Could not DM welcome to member ${member.id} in guild ${guild.id}:`, error.message);
+      }
+    }
+
     if (!settings.greet_channel_id || !settings.greet_message) {
       console.log(`[guildMemberAdd] No greet config for guild ${guild.id} — skipping.`);
       return;

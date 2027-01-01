@@ -8,7 +8,7 @@ import { LOG_COLORS, sendLogEmbed, userText } from '../utils/logger.js';
 
 export const data = new SlashCommandBuilder()
   .setName('test')
-  .setDescription('Test the configured welcome/leave/boost messages')
+  .setDescription('Test the configured welcome/leave/boost/DM messages')
   .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
   .setDMPermission(false)
   .addSubcommand((sub) =>
@@ -19,6 +19,9 @@ export const data = new SlashCommandBuilder()
   )
   .addSubcommand((sub) =>
     sub.setName('boost').setDescription('Test the boost announcement in the boost channel'),
+  )
+  .addSubcommand((sub) =>
+    sub.setName('dm-greet').setDescription('Test the DM welcome message in your own DMs'),
   );
 
 export async function execute(interaction) {
@@ -33,6 +36,58 @@ export async function execute(interaction) {
   const sub = interaction.options.getSubcommand();
   const settings = getSettings(interaction.guildId);
   const label = sub;
+
+  if (sub === 'dm-greet') {
+    const dmMessage = settings.dm_greet_message;
+    if (!dmMessage) {
+      await interaction.reply({
+        content: 'No DM welcome message is set. Use `/set dm-greet message:<text>` first.',
+        ephemeral: true,
+      });
+      return;
+    }
+
+    const payload = parseMessage(
+      dmMessage,
+      { user: interaction.user, guild: interaction.guild },
+      (name) => getEmbed(interaction.guildId, name),
+    );
+    if (!payload.content && payload.embeds.length === 0) {
+      await interaction.reply({
+        content: 'The configured DM welcome message is empty after parsing (check any `{embed:name}` tags).',
+        ephemeral: true,
+      });
+      return;
+    }
+
+    try {
+      await interaction.user.send(payload);
+    } catch (error) {
+      console.error('[test] Failed to send DM greet test:', error);
+      await interaction.reply({
+        content: 'I could not send you a DM. Make sure your DMs are open for server members (or unblock the bot), then try again.',
+        ephemeral: true,
+      });
+      return;
+    }
+
+    await interaction.reply({
+      content: '✅ Sent a test DM greet message to your DMs.',
+      ephemeral: true,
+    });
+
+    void sendLogEmbed(interaction.guild, {
+      title: '🧪 Test Message',
+      color: LOG_COLORS.blue,
+      fields: [
+        { name: 'Action Type', value: 'Test', inline: true },
+        { name: 'Triggered By', value: userText(interaction.user), inline: true },
+        { name: 'Test Type', value: 'dm-greet', inline: true },
+        { name: 'Target Channel', value: 'Direct Messages' },
+      ],
+    });
+    return;
+  }
 
   const channelId =
     sub === 'greet'

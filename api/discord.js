@@ -49,7 +49,8 @@ async function ensureSchema() {
       boost_channel_id TEXT,
       boost_message TEXT,
       booster_role_id TEXT,
-      log_channel_id TEXT
+      log_channel_id TEXT,
+      dm_greet_message TEXT
     );
     CREATE TABLE IF NOT EXISTS embeds (
       guild_id TEXT NOT NULL,
@@ -84,7 +85,7 @@ async function ensureSchema() {
     );
   `);
   // Safe migrations for existing Turso databases (ignore duplicate-column).
-  for (const column of ['boost_channel_id', 'boost_message', 'booster_role_id', 'log_channel_id']) {
+  for (const column of ['boost_channel_id', 'boost_message', 'booster_role_id', 'log_channel_id', 'dm_greet_message']) {
     try {
       await db().execute(`ALTER TABLE guild_settings ADD COLUMN ${column} TEXT`);
     } catch (err) {
@@ -111,12 +112,13 @@ async function getSettings(guildId) {
         boost_message: null,
         booster_role_id: null,
         log_channel_id: null,
+        dm_greet_message: null,
       };
 }
 
 const SETTING_COLUMNS = new Set([
   'greet_channel_id', 'greet_message', 'leave_channel_id', 'leave_message', 'quarantine_role_id',
-  'boost_channel_id', 'boost_message', 'booster_role_id', 'log_channel_id',
+  'boost_channel_id', 'boost_message', 'booster_role_id', 'log_channel_id', 'dm_greet_message',
 ]);
 
 async function setSetting(guildId, column, value) {
@@ -694,6 +696,17 @@ async function handleSet(interaction, group, sub, opts) {
     logConfigChangeRest(interaction, guildId, 'log channel', `<#${channelId}>`);
     return ephemeral(`✅ Bot action logs will now be sent in <#${channelId}>.`);
   }
+  if (!group && sub === 'dm-greet') {
+    const rawMessage = String(opts.get('message') || '');
+    if (/^(disable|off)$/i.test(rawMessage.trim())) {
+      await setSetting(guildId, 'dm_greet_message', null);
+      logConfigChangeRest(interaction, guildId, 'dm-greet message', 'disabled');
+      return ephemeral('✅ DM welcoming is disabled. New members will no longer receive a DM welcome message.');
+    }
+    await setSetting(guildId, 'dm_greet_message', rawMessage);
+    logConfigChangeRest(interaction, guildId, 'dm-greet message', rawMessage);
+    return ephemeral('✅ DM welcome message updated. Test it with `/test dm-greet`.');
+  }
   return ephemeral('Unknown subcommand.');
 }
 
@@ -704,6 +717,44 @@ async function handleTest(interaction, sub) {
   }
   const settings = await getSettings(guildId);
   const label = sub;
+
+  if (sub === 'dm-greet') {
+    const dmMessage = settings.dm_greet_message;
+    if (!dmMessage) {
+      return ephemeral('No DM welcome message is set. Use `/set dm-greet message:<text>` first.');
+    }
+
+    const guild = await guildCtx(guildId);
+    const payload = await parseMessageWithDb(dmMessage, { user: userCtx(interaction.member?.user), guild }, guildId);
+    if (!payload.content && (!payload.embeds || payload.embeds.length === 0)) {
+      return ephemeral('The configured DM welcome message is empty after parsing (check any `{embed:name}` tags).');
+    }
+
+    try {
+      const dm = await discordApi('/users/@me/channels', {
+        method: 'POST',
+        body: { recipient_id: interaction.member.user.id },
+      });
+      const body = {};
+      if (payload.content) body.content = payload.content;
+      if (payload.embeds?.length) body.embeds = payload.embeds;
+      await discordApi(`/channels/${dm.id}/messages`, { method: 'POST', body });
+    } catch {
+      return ephemeral('I could not send you a DM. Make sure your DMs are open for server members (or unblock the bot), then try again.');
+    }
+
+    void sendLogEmbedRest(guildId, {
+      title: '🧪 Test Message',
+      color: LOG_COLORS.blue,
+      fields: [
+        { name: 'Action Type', value: 'Test', inline: true },
+        { name: 'Triggered By', value: logUserText(interaction.member?.user), inline: true },
+        { name: 'Test Type', value: 'dm-greet', inline: true },
+        { name: 'Target Channel', value: 'Direct Messages' },
+      ],
+    });
+    return ephemeral('✅ Sent a test DM greet message to your DMs.');
+  }
   const channelId =
     sub === 'greet'
       ? settings.greet_channel_id
@@ -1575,7 +1626,8 @@ export default async function handler(req, res) {
   const shouldDefer =
     ['kick', 'ban', 'unban', 'timeout', 'vc-connect', 'vc-disconnect', 'vc-game'].includes(interaction.data?.name) ||
     (interaction.data?.name === 'warn' && (deferSub === 'add' || deferSub === 'clear')) ||
-    (interaction.data?.name === 'set' && deferGroup === 'log');
+    (interaction.data?.name === 'set' && deferGroup === 'log') ||
+    (interaction.data?.name === 'test' && deferSub === 'dm-greet');
 
   if (shouldDefer) {
     res.status(200).json({ type: 5, data: { flags: 64 } });

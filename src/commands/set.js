@@ -4,6 +4,7 @@ import {
   SlashCommandBuilder,
 } from 'discord.js';
 import {
+  setDmGreetMessage,
   setBoostChannel,
   setBoostMessage,
   setBoosterRole,
@@ -135,6 +136,18 @@ export const data = new SlashCommandBuilder()
           sub.setName('channel').setDescription('Channel for bot action logs'),
           'Channel to send bot action log embeds in',
         ),
+      ),
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName('dm-greet')
+      .setDescription('Set the DM welcome message sent to new members')
+      .addStringOption((option) =>
+        option
+          .setName('message')
+          .setDescription("DM welcome message (supports variables and {embed:name}). Use 'disable' or 'off' to clear.")
+          .setRequired(true)
+          .setMaxLength(4000),
       ),
   );
 
@@ -332,6 +345,26 @@ export async function execute(interaction) {
     });
     // Confirmation embed in the newly configured log channel.
     logConfigChange(interaction, 'log channel', `<#${channel.id}>`);
+    return;
+  }
+
+  if (!group && sub === 'dm-greet') {
+    const rawMessage = interaction.options.getString('message') ?? '';
+    if (/^(disable|off)$/i.test(rawMessage.trim())) {
+      setDmGreetMessage(guildId, null);
+      await interaction.reply({
+        content: '✅ DM welcoming is disabled. New members will no longer receive a DM welcome message.',
+        ephemeral: true,
+      });
+      logConfigChange(interaction, 'dm-greet message', 'disabled');
+      return;
+    }
+    setDmGreetMessage(guildId, rawMessage);
+    await interaction.reply({
+      content: '✅ DM welcome message updated. Test it with `/test dm-greet`.',
+      ephemeral: true,
+    });
+    logConfigChange(interaction, 'dm-greet message', rawMessage);
     return;
   }
 

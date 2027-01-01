@@ -30,7 +30,8 @@ db.exec(`
     boost_channel_id TEXT,
     boost_message TEXT,
     booster_role_id TEXT,
-    log_channel_id TEXT
+    log_channel_id TEXT,
+    dm_greet_message TEXT
   );
 
   CREATE TABLE IF NOT EXISTS embeds (
@@ -73,7 +74,7 @@ db.exec(`
 
 // Safe migrations for existing databases: add columns created after the
 // original schema, ignoring "duplicate column" errors on re-run.
-for (const column of ['boost_channel_id', 'boost_message', 'booster_role_id', 'log_channel_id']) {
+for (const column of ['boost_channel_id', 'boost_message', 'booster_role_id', 'log_channel_id', 'dm_greet_message']) {
   try {
     db.exec(`ALTER TABLE guild_settings ADD COLUMN ${column} TEXT`);
   } catch (error) {
@@ -95,6 +96,7 @@ const SETTING_COLUMNS = new Set([
   'boost_message',
   'booster_role_id',
   'log_channel_id',
+  'dm_greet_message',
 ]);
 
 export function getSettings(guildId) {
@@ -110,6 +112,7 @@ export function getSettings(guildId) {
       boost_message: null,
       booster_role_id: null,
       log_channel_id: null,
+      dm_greet_message: null,
     }
   );
 }
@@ -142,6 +145,8 @@ export const setBoosterRole = (guildId, roleId) =>
   setSetting(guildId, 'booster_role_id', roleId);
 export const setLogChannel = (guildId, channelId) =>
   setSetting(guildId, 'log_channel_id', channelId);
+export const setDmGreetMessage = (guildId, message) =>
+  setSetting(guildId, 'dm_greet_message', message);
 
 // ---------------------------------------------------------------------------
 // Embeds
@@ -266,8 +271,8 @@ export async function syncFromRemote() {
       db.prepare('DELETE FROM warnings').run();
       const insSettings = db.prepare(
         `INSERT INTO guild_settings
-           (guild_id, greet_channel_id, greet_message, leave_channel_id, leave_message, quarantine_role_id, boost_channel_id, boost_message, booster_role_id, log_channel_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (guild_id, greet_channel_id, greet_message, leave_channel_id, leave_message, quarantine_role_id, boost_channel_id, boost_message, booster_role_id, log_channel_id, dm_greet_message)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const s of data.settings) {
         insSettings.run(
@@ -281,6 +286,7 @@ export async function syncFromRemote() {
           s.boost_message ?? null,
           s.booster_role_id ?? null,
           s.log_channel_id ?? null,
+          s.dm_greet_message ?? null,
         );
       }
       const insEmbed = db.prepare(
